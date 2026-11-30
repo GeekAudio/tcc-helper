@@ -13,7 +13,8 @@ func usage() -> Never {
       tcchelper-cli services                              列出系统认识的全部服务
       tcchelper-cli computer-use [--apply] [--app PATH]   检测 Computer Use；--apply 补齐两项系统权限
       tcchelper-cli auto [--root DIR]... [--apply]        自动补齐或刷新授权（默认只预演）
-                       [--db user|system] [--no-launchd] [--no-running] [--service kTCCServiceX]
+                       [--db user|system] [--no-launchd] [--no-running] [--no-helpers]
+                       [--service kTCCServiceX]
       tcchelper-cli inspect  <App>                        看目标 App 的 bundle id / 签名
       tcchelper-cli list     <App> [--db user|system]     列出该 App 的条目
       tcchelper-cli dry      <App> <service> [--db ...]   预演（不写库）
@@ -114,17 +115,19 @@ case "auto":
     if roots.isEmpty { roots = ["/Applications"] }
     let useLaunchd = !has("--no-launchd")
     let useRunning = !has("--no-running")
+    let useHelpers = !has("--no-helpers")
     let onlyService = flag("--service")
 
     print("扫描范围：")
     for r in roots { print("  · 目录 \(r)") }
     if useLaunchd { print("  · launchd 注册的后台组件") }
     if useRunning { print("  · 正在运行的 App") }
-    print("  · 组件目录（音频驱动 / 特权 helper…）")
+    if useHelpers { print("  · 组件目录（音频驱动 / 特权 helper…）") }
     print()
 
     let tScan = Date()
-    var targets = AutoGrant.scan(roots: roots, includeLaunchd: useLaunchd, includeRunning: useRunning)
+    var targets = AutoGrant.scan(roots: roots, includeLaunchd: useLaunchd,
+                                 includeRunning: useRunning, includeHelpers: useHelpers)
     let scanSec = String(format: "%.1f", Date().timeIntervalSince(tScan))
     print("（扫描用时 \(scanSec)s）")
     print()
@@ -161,8 +164,10 @@ case "auto":
         print("    bundle id : \(t.bundleID)")
         print("    路径      : \(t.path)")
         print("    来源      : \(t.source)")
-        let sig = t.hasDR ? "有显式 DR（csreq 会生成）" : "无显式 DR（csreq 留空）"
-        print("    签名      : \(sig)")
+        if !pending.isEmpty {
+            let sig = t.requirementForGrant(in: db).isEmpty ? "csreq 留空" : "使用当前签名（生成 csreq）"
+            print("    签名      : \(sig)")
+        }
         let declared = t.declaredServices(in: db)
         print("    需要      : \(declared.joined(separator: ", "))")
         if pending.isEmpty {

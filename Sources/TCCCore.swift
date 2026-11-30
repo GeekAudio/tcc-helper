@@ -385,6 +385,7 @@ enum TCCCore {
     }
 
     /// Replace the standard permission row for a target and service.
+    /// The indirect identifier is part of the row key; its type may be NULL.
     /// The caller owns the surrounding transaction so this can be combined with
     /// other grants in a batch without introducing nested transactions.
     static func revokeThenGrantSQL(service: String, client: String, clientType: Int,
@@ -396,7 +397,7 @@ enum TCCCore {
         return """
         DELETE FROM access
         WHERE service=\(q(service)) AND client=\(q(client)) AND client_type=\(clientType)
-          AND indirect_object_identifier_type=0 AND indirect_object_identifier='UNUSED';
+          AND indirect_object_identifier='UNUSED';
         \(grant)
         """
     }

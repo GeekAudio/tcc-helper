@@ -27,6 +27,7 @@ struct AutoTarget: Identifiable {
     var bundleID: String
     var hasDR: Bool
     var dr: String
+    var drImplicit: String = ""
     var services: [String]          // 由 Info.plist 推导（用户库）
     var systemServices: [String] = []  // 由 Info.plist 推导（系统库）
     var source: String              // 从哪儿发现的
@@ -48,6 +49,14 @@ struct AutoTarget: Identifiable {
     }
 
     var pendingCount: Int { pendingServices(in: .user).count + pendingServices(in: .system).count }
+
+    func requirementForGrant(in db: TCCDB) -> String {
+        if hasDR { return dr }
+        // 重授已更新的 ad-hoc App 时，使用当前签名的 cdhash 绑定新条目。
+        let grants = permissions(in: db)
+        return declaredServices(in: db).contains { grants.needsRefresh($0, updatedAt: updatedAt) }
+            ? drImplicit : ""
+    }
 }
 
 enum AutoGrant {
@@ -137,27 +146,28 @@ enum AutoGrant {
         let info = TCCCore.inspect(path: t.path)
         t.hasDR = info.hasDR
         t.dr = info.dr
+        t.drImplicit = info.drImplicit
     }
 
     /// 并行补齐一批目标的签名信息（串行的话每个 codesign 约 0.5s，几十个就很明显）
     static func enrichAll(_ targets: [AutoTarget]) -> [AutoTarget] {
         var out = targets
-        let idx = out.indices.filter { out[$0].dr.isEmpty }
+        let idx = out.indices.filter { out[$0].dr.isEmpty && out[$0].drImplicit.isEmpty }
         guard !idx.isEmpty else { return out }
         let paths = idx.map { out[$0].path }      // 先取出不可变副本，避免并发读数组
-        var hasDR = [Bool](repeating: false, count: idx.count)
-        var drs = [String](repeating: "", count: idx.count)
+        var requirements = [(explicit: String, implicit: String)](repeating: ("", ""), count: idx.count)
         let lock = NSLock()
         DispatchQueue.concurrentPerform(iterations: idx.count) { k in
             let info = TCCCore.inspect(path: paths[k])
             lock.lock()
-            hasDR[k] = info.hasDR
-            drs[k] = info.dr
+            requirements[k] = (info.dr, info.drImplicit)
             lock.unlock()
         }
         for (k, i) in idx.enumerated() {
-            out[i].hasDR = hasDR[k]
-            out[i].dr = drs[k]
+            let requirement = requirements[k]
+            out[i].hasDR = !requirement.explicit.isEmpty
+            out[i].dr = requirement.explicit
+            out[i].drImplicit = requirement.implicit
         }
         return out
     }
@@ -370,8 +380,7 @@ enum AutoGrant {
     static func existingGrants(databasePath: String) -> [String: AutoPermissions] {
         let sql = """
             SELECT client, service, MAX(CASE WHEN auth_value=2 THEN 1 ELSE 0 END),
-                COALESCE(MAX(CASE WHEN indirect_object_identifier_type=0
-                AND indirect_object_identifier='UNUSED' THEN last_modified END), 0)
+                COALESCE(MAX(CASE WHEN indirect_object_identifier='UNUSED' THEN last_modified END), 0)
             FROM access WHERE client_type=0 GROUP BY client, service;
             """
         let r = Sh.run("/usr/bin/sqlite3", ["-readonly", "-separator", "|", databasePath, sql])
@@ -416,10 +425,11 @@ enum AutoGrant {
         for var t in items {
             let svcList = t.pendingServices(in: db)
             guard !svcList.isEmpty else { continue }
-            if t.dr.isEmpty { enrich(&t) }   // 单个补（调用方通常已用 enrichAll 并行补过）
+            if t.dr.isEmpty && t.drImplicit.isEmpty { enrich(&t) }
             var csreqPath: String? = nil
-            if t.hasDR {
-                let (blob, note) = TCCCore.makeCsreq(dr: t.dr)
+            let requirement = t.requirementForGrant(in: db)
+            if !requirement.isEmpty {
+                let (blob, note) = TCCCore.makeCsreq(dr: requirement)
                 guard let blob, blob.starts(with: [0xfa, 0xde, 0x0c, 0x00]) else {
                     res.failed += svcList.count
                     res.log.append("✗ \(t.displayName)：\(note)")

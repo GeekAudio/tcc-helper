@@ -104,21 +104,32 @@ CREATE TABLE access (
   auth_version INTEGER, csreq BLOB, policy_id INTEGER,
   indirect_object_identifier_type INTEGER, indirect_object_identifier TEXT,
   flags INTEGER, last_modified INTEGER,
-  UNIQUE(service, client, client_type, indirect_object_identifier_type, indirect_object_identifier)
+  PRIMARY KEY(service, client, client_type, indirect_object_identifier)
 );
-INSERT INTO access VALUES('kTCCServiceAppleEvents','\(quotedClient)',0,0,4,1,X'AA',NULL,0,'UNUSED',0,1);
+INSERT INTO access VALUES('kTCCServiceAppleEvents','\(quotedClient)',0,0,4,1,X'AA',NULL,NULL,'UNUSED',0,1);
 INSERT INTO access VALUES('kTCCServiceAppleEvents','\(quotedClient)',0,0,4,1,X'BB',NULL,1,'com.example.destination',0,1);
 INSERT INTO access VALUES('kTCCServiceCamera','\(quotedClient)',0,0,4,1,X'CC',NULL,0,'UNUSED',0,1);
+CREATE TABLE regrant_events (action TEXT, client TEXT, service TEXT);
+CREATE TRIGGER record_revoke AFTER DELETE ON access BEGIN
+  INSERT INTO regrant_events VALUES('DELETE', OLD.client, OLD.service);
+END;
+CREATE TRIGGER record_grant AFTER INSERT ON access BEGIN
+  INSERT INTO regrant_events VALUES('INSERT', NEW.client, NEW.service);
+END;
 """])
 check(regrantSetup.status == 0, "regrant fixture created")
 let csreqFixture = root + "/regrant.csreq"
 try Data([0xDE, 0xAD]).write(to: URL(fileURLWithPath: csreqFixture))
-let regrantSQL = "BEGIN IMMEDIATE;\n"
+let regrantSQL = "PRAGMA recursive_triggers=OFF;\nBEGIN IMMEDIATE;\n"
     + TCCCore.revokeThenGrantSQL(service: "kTCCServiceAppleEvents", client: regrantClient,
                                  clientType: 0, csreqPath: csreqFixture)
     + "\nCOMMIT;"
 let regrant = Sh.run("/usr/bin/sqlite3", ["-bail", regrantDB, regrantSQL])
 check(regrant.status == 0, "revoke-then-grant SQL completes in one transaction")
+let regrantEvents = Sh.run("/usr/bin/sqlite3", [regrantDB,
+    "SELECT action FROM regrant_events WHERE client='\(quotedClient)' ORDER BY rowid;"])
+check(regrantEvents.out.split(separator: "\n") == ["DELETE", "INSERT"],
+      "regrant explicitly deletes the standard row with NULL type before inserting")
 let standardGrant = Sh.run("/usr/bin/sqlite3", [regrantDB,
     "SELECT auth_value || ':' || hex(csreq) FROM access WHERE service='kTCCServiceAppleEvents' "
     + "AND client='\(quotedClient)' AND indirect_object_identifier_type=0 "
@@ -146,7 +157,7 @@ check(updatedAt > 0, "automatic grant reads the app installation timestamp")
 check(AutoGrant.bundleUpdatedAt(root + "/absent.app", executable: "helper") == 0,
       "missing app files do not make a permission stale")
 let autoSetup = Sh.run("/usr/bin/sqlite3", [regrantDB, """
-INSERT INTO access VALUES('\(microphone)','test.audio',0,2,4,1,X'AA',NULL,0,'UNUSED',0,\(updatedAt - 120));
+INSERT INTO access VALUES('\(microphone)','test.audio',0,2,4,1,X'AA',NULL,NULL,'UNUSED',0,\(updatedAt - 120));
 INSERT INTO access VALUES('\(camera)','test.audio',0,2,4,1,X'BB',NULL,0,'UNUSED',0,\(updatedAt));
 INSERT INTO access VALUES('\(appleEvents)','test.audio',0,2,4,1,X'CC',NULL,1,'com.example.destination',0,1);
 INSERT INTO access VALUES('\(accessibility)','test.audio',0,0,4,1,X'DD',NULL,0,'UNUSED',0,\(updatedAt - 120));
@@ -154,11 +165,14 @@ INSERT INTO access VALUES('\(accessibility)','test.audio',0,0,4,1,X'DD',NULL,0,'
 check(autoSetup.status == 0, "automatic grant fixture covers stale, current, and recipient-specific rows")
 let grants = AutoGrant.existingGrants(databasePath: regrantDB)["test.audio"]!
 var autoTarget = AutoTarget(path: audio, bundleID: "test.audio", hasDR: false, dr: "",
+                            drImplicit: "cdhash H\"a4b8bc85d59105269ddafc70d53f0c82ac9a6ded\"",
                             services: [microphone, camera, appleEvents, audioCapture],
                             systemServices: [accessibility], source: "fixture", updatedAt: updatedAt,
                             existing: grants, systemExisting: grants)
 check(autoTarget.pendingServices(in: .user) == [microphone, audioCapture],
       "automatic pass selects only the stale and missing user permissions")
+check(autoTarget.requirementForGrant(in: .user) == autoTarget.drImplicit,
+      "renewing an ad-hoc app uses its current code requirement")
 check(autoTarget.pendingServices(in: .system) == [accessibility]
       && autoTarget.systemExisting.needsRefresh(accessibility, updatedAt: updatedAt),
       "a stale denied permission is scheduled for revoke and grant in the system pass")
