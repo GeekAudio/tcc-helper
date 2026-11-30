@@ -15,12 +15,12 @@ TCC Helper 反过来做：读每个 App 的 `Info.plist`，反推它声明了哪
 
 ## 怎么用
 
-**一键授权**——点一下，自动扫描已安装的应用 → 找出还缺的权限 → 一次事务写完 → 重启权限服务。
+**一键授权**会扫描已安装的应用，补齐缺失权限。如果 App 安装文件比现有授权更新，则在同一个数据库事务内撤销并重新授权。
 
 - 用户库（麦克风 / 摄像头 / 音频采集 / 蓝牙）不需要密码
 - 系统库（辅助功能 / 系统音频录制）会要一次管理员密码
 
-**高级模式**——手动选数据库、挑目标应用、指定服务，预演 / 授权 / 撤销 / 查看现有条目。
+**高级模式**可以手动选择数据库、应用和权限。运行中应用列表按图标和名称显示前台应用。点击「授权」会在同一个事务内撤销并重新写入所选权限。
 
 **Computer Use 授权**——主界面点击「Computer Use 授权」，自动找到 ChatGPT / Codex 实际使用的电脑操作组件，显示并补齐**辅助功能**和**屏幕录制**权限。也会纳入「一键授权」的自动扫描，不用手动钻进隐藏目录找 helper。
 
@@ -89,11 +89,11 @@ then writes the corresponding rows into the TCC database.
 
 ### Usage
 
-- **Grant All** — one click: scan installed apps, find what is missing, write everything in a single
-  transaction, restart the permission service. The user database needs no password; the system
-  database asks for an admin password once.
-- **Advanced** — pick the database, target app and service manually; preview, grant, revoke and
-  inspect existing entries.
+- **Grant All** fills missing permissions for installed apps. If an app's installed files are newer
+  than its permission entry, it revokes and grants that permission again in one transaction.
+  The system database asks for an admin password once.
+- **Advanced** lets you pick the database, target app and service. The running-app picker displays
+  foreground apps by icon and name. Grant revokes and rewrites the selected permission in one transaction.
 - **Authorize Computer Use** — finds the actual ChatGPT / Codex desktop-control helper, shows its
   Accessibility and Screen Recording status, and repairs these two permissions. The helper is also
   included in Grant All, even when it is not running. Custom `CODEX_HOME` locations are supported.

@@ -17,7 +17,7 @@ enum CopyTable {
     static let zh: [String: String] = [
         // 主界面
         "tagline":          "一键补全系统权限",
-        "lead":             "为所有已安装的应用补上缺失的隐私权限，不用逐个弹窗。",
+        "lead":             "补齐缺失的隐私权限，并刷新更新后仍沿用旧授权的应用。",
         "grantAll":         "一键授权",
         "scanning":         "正在扫描",
         "writing":          "正在写入",
@@ -25,11 +25,12 @@ enum CopyTable {
         "nothingShort":     "无需处理",
         "retry":            "重试",
         "ready":            "准备就绪",
-        "readyHint":        "点一下，自动找出缺权限的应用并写入。",
+        "readyHint":        "点一下，检查并补齐或刷新权限。",
         "scanningHint":     "正在检查已安装的应用…",
-        "foundHint":        "发现 %d 个应用缺 %d 项权限",
+        "foundHint":        "%d 个应用有 %d 项权限待处理",
         "applyingHint":     "正在写入权限数据库，系统可能会要求输入管理员密码…",
         "doneHint":         "完成：%d 个应用，%d 项权限",
+        "partialHint":      "已授权 %d 项，%d 项未完成。",
         "allGoodHint":      "所有应用声明的权限都已就绪。",
         "failedHint":       "写入失败，请展开高级模式查看详情。",
         "needFDA":          "读不到权限数据库，需要「完全磁盘访问权限」。",
@@ -139,7 +140,8 @@ enum CopyTable {
 
         // 弹窗
         "runningTitle":     "选择运行中的应用",
-        "runningInfo":      "只列出有应用标识的进程，包内后台组件也在其中。",
+        "runningInfo":      "只显示已启动的图形应用。",
+        "runningNone":      "没有正在运行的应用",
         "appPickMessage":   "选择一个应用；需要给包内子组件授权时，可以进到它内部去选。",
         "ok":               "确定",
         "cancel":           "取消",
@@ -168,7 +170,7 @@ enum CopyTable {
         "cuVerifyFailed":   "Both permissions could not be verified. Check again, and restart ChatGPT or Codex if needed.",
         // Main
         "tagline":          "One-click permission repair",
-        "lead":             "Fills in missing permissions for every installed app.",
+        "lead":             "Fills in missing permissions and refreshes grants for updated apps.",
         "grantAll":         "Grant All",
         "scanning":         "Scanning",
         "writing":          "Writing",
@@ -176,11 +178,12 @@ enum CopyTable {
         "nothingShort":     "All set",
         "retry":            "Retry",
         "ready":            "Ready",
-        "readyHint":        "One click finds apps with missing permissions and writes them in.",
+        "readyHint":        "Check, fill in, and refresh app permissions in one click.",
         "scanningHint":     "Checking installed applications…",
-        "foundHint":        "%d apps · %d permissions missing",
+        "foundHint":        "%d apps · %d permissions to process",
         "applyingHint":     "Writing to the permission database. macOS may ask for an administrator password…",
         "doneHint":         "Done: %d apps, %d permissions",
+        "partialHint":      "%d granted, %d could not be completed.",
         "allGoodHint":      "Every declared permission is already in place.",
         "failedHint":       "Write failed. Open Advanced for details.",
         "needFDA":          "The permission database is unreadable. Full Disk Access is required.",
@@ -269,7 +272,8 @@ enum CopyTable {
 
         // Dialogs
         "runningTitle":     "Choose a Running App",
-        "runningInfo":      "Only processes with a bundle identifier are listed, including background helpers.",
+        "runningInfo":      "Only running graphical apps are shown.",
+        "runningNone":      "No apps are currently running",
         "appPickMessage":   "Pick an app. To authorize a component inside a bundle, navigate into it.",
         "ok":               "OK",
         "cancel":           "Cancel",

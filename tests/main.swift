@@ -94,4 +94,84 @@ check(backupFailure.status != 0 && ComputerUse.status(path: helper, databasePath
 let success = runWrite("BEGIN; UPDATE access SET auth_value=0; COMMIT;", backupPath: root + "/second.db")
 check(success.status == 0 && fm.fileExists(atPath: restartMarker), "successful write reaches the restart step")
 check(!ComputerUse.status(path: helper, databasePath: db).ready, "successful write changes the test database")
-print("All Computer Use regression checks passed. No system permissions were changed.")
+
+let regrantDB = root + "/regrant.db"
+let regrantClient = "com.example.target'quoted"
+let quotedClient = regrantClient.replacingOccurrences(of: "'", with: "''")
+let regrantSetup = Sh.run("/usr/bin/sqlite3", [regrantDB, """
+CREATE TABLE access (
+  service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER, auth_reason INTEGER,
+  auth_version INTEGER, csreq BLOB, policy_id INTEGER,
+  indirect_object_identifier_type INTEGER, indirect_object_identifier TEXT,
+  flags INTEGER, last_modified INTEGER,
+  UNIQUE(service, client, client_type, indirect_object_identifier_type, indirect_object_identifier)
+);
+INSERT INTO access VALUES('kTCCServiceAppleEvents','\(quotedClient)',0,0,4,1,X'AA',NULL,0,'UNUSED',0,1);
+INSERT INTO access VALUES('kTCCServiceAppleEvents','\(quotedClient)',0,0,4,1,X'BB',NULL,1,'com.example.destination',0,1);
+INSERT INTO access VALUES('kTCCServiceCamera','\(quotedClient)',0,0,4,1,X'CC',NULL,0,'UNUSED',0,1);
+"""])
+check(regrantSetup.status == 0, "regrant fixture created")
+let csreqFixture = root + "/regrant.csreq"
+try Data([0xDE, 0xAD]).write(to: URL(fileURLWithPath: csreqFixture))
+let regrantSQL = "BEGIN IMMEDIATE;\n"
+    + TCCCore.revokeThenGrantSQL(service: "kTCCServiceAppleEvents", client: regrantClient,
+                                 clientType: 0, csreqPath: csreqFixture)
+    + "\nCOMMIT;"
+let regrant = Sh.run("/usr/bin/sqlite3", ["-bail", regrantDB, regrantSQL])
+check(regrant.status == 0, "revoke-then-grant SQL completes in one transaction")
+let standardGrant = Sh.run("/usr/bin/sqlite3", [regrantDB,
+    "SELECT auth_value || ':' || hex(csreq) FROM access WHERE service='kTCCServiceAppleEvents' "
+    + "AND client='\(quotedClient)' AND indirect_object_identifier_type=0 "
+    + "AND indirect_object_identifier='UNUSED';"])
+check(standardGrant.out.trimmingCharacters(in: .whitespacesAndNewlines) == "2:DEAD",
+      "regrant replaces the standard row with current authorization and csreq")
+let targetedGrant = Sh.run("/usr/bin/sqlite3", [regrantDB,
+    "SELECT auth_value || ':' || hex(csreq) FROM access WHERE service='kTCCServiceAppleEvents' "
+    + "AND client='\(quotedClient)' AND indirect_object_identifier_type=1 "
+    + "AND indirect_object_identifier='com.example.destination';"])
+check(targetedGrant.out.trimmingCharacters(in: .whitespacesAndNewlines) == "0:BB",
+      "regrant leaves AppleEvents target-specific rows untouched")
+let otherService = Sh.run("/usr/bin/sqlite3", [regrantDB,
+    "SELECT auth_value || ':' || hex(csreq) FROM access WHERE service='kTCCServiceCamera' "
+    + "AND client='\(quotedClient)' AND indirect_object_identifier_type=0;"])
+check(otherService.out.trimmingCharacters(in: .whitespacesAndNewlines) == "0:CC",
+      "regrant leaves other service rows untouched")
+let microphone = "kTCCServiceMicrophone"
+let camera = "kTCCServiceCamera"
+let appleEvents = "kTCCServiceAppleEvents"
+let accessibility = "kTCCServiceAccessibility"
+let audioCapture = "kTCCServiceAudioCapture"
+let updatedAt = AutoGrant.bundleUpdatedAt(audio, executable: "helper")
+check(updatedAt > 0, "automatic grant reads the app installation timestamp")
+check(AutoGrant.bundleUpdatedAt(root + "/absent.app", executable: "helper") == 0,
+      "missing app files do not make a permission stale")
+let autoSetup = Sh.run("/usr/bin/sqlite3", [regrantDB, """
+INSERT INTO access VALUES('\(microphone)','test.audio',0,2,4,1,X'AA',NULL,0,'UNUSED',0,\(updatedAt - 120));
+INSERT INTO access VALUES('\(camera)','test.audio',0,2,4,1,X'BB',NULL,0,'UNUSED',0,\(updatedAt));
+INSERT INTO access VALUES('\(appleEvents)','test.audio',0,2,4,1,X'CC',NULL,1,'com.example.destination',0,1);
+INSERT INTO access VALUES('\(accessibility)','test.audio',0,0,4,1,X'DD',NULL,0,'UNUSED',0,\(updatedAt - 120));
+"""])
+check(autoSetup.status == 0, "automatic grant fixture covers stale, current, and recipient-specific rows")
+let grants = AutoGrant.existingGrants(databasePath: regrantDB)["test.audio"]!
+var autoTarget = AutoTarget(path: audio, bundleID: "test.audio", hasDR: false, dr: "",
+                            services: [microphone, camera, appleEvents, audioCapture],
+                            systemServices: [accessibility], source: "fixture", updatedAt: updatedAt,
+                            existing: grants, systemExisting: grants)
+check(autoTarget.pendingServices(in: .user) == [microphone, audioCapture],
+      "automatic pass selects only the stale and missing user permissions")
+check(autoTarget.pendingServices(in: .system) == [accessibility]
+      && autoTarget.systemExisting.needsRefresh(accessibility, updatedAt: updatedAt),
+      "a stale denied permission is scheduled for revoke and grant in the system pass")
+let autoSQL = autoTarget.pendingServices(in: .user).map {
+    AutoGrant.permissionSQL(for: autoTarget, service: $0, db: .user, csreqPath: csreqFixture)
+}.joined(separator: "\n")
+check(autoSQL.components(separatedBy: "DELETE FROM access").count == 2,
+      "automatic grant explicitly revokes only the stale permission")
+let autoWrite = Sh.run("/usr/bin/sqlite3", ["-bail", regrantDB, "BEGIN IMMEDIATE;\n" + autoSQL + "\nCOMMIT;"])
+check(autoWrite.status == 0, "automatic renewal and missing grants commit together")
+let updatedGrants = AutoGrant.existingGrants(databasePath: regrantDB)["test.audio"]!
+autoTarget.existing = updatedGrants
+check(autoTarget.pendingServices(in: .user).isEmpty, "repeated scan leaves the renewed permissions alone")
+check(updatedGrants.standardModifiedAt[camera] == updatedAt && updatedGrants.standardModifiedAt[appleEvents] == 0,
+      "automatic renewal preserves current grants and specific Automation recipients")
+print("All TCC regression checks passed. No system permissions were changed.")

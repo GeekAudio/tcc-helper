@@ -9,6 +9,17 @@
 
 import Foundation
 import AppKit
+import Darwin
+
+struct AutoPermissions {
+    var allowed: Set<String> = []
+    var standardModifiedAt: [String: Int64] = [:]
+
+    func needsRefresh(_ service: String, updatedAt: Int64) -> Bool {
+        guard let modifiedAt = standardModifiedAt[service], modifiedAt > 0 else { return false }
+        return modifiedAt < updatedAt
+    }
+}
 
 struct AutoTarget: Identifiable {
     var id: String { path }
@@ -19,17 +30,24 @@ struct AutoTarget: Identifiable {
     var services: [String]          // 由 Info.plist 推导（用户库）
     var systemServices: [String] = []  // 由 Info.plist 推导（系统库）
     var source: String              // 从哪儿发现的
-    var existing: Set<String> = []  // 用户库里已有「已允许」的服务
-    var systemExisting: Set<String> = []  // 系统库里已有「已允许」的服务
+    var updatedAt: Int64 = 0
+    var existing = AutoPermissions()
+    var systemExisting = AutoPermissions()
     var selected: Bool = true
 
     var displayName: String { ((path as NSString).lastPathComponent as NSString).deletingPathExtension }
-    /// 还缺哪些（用户库）
-    var missing: [String] { services.filter { !existing.contains($0) } }
-    /// 还缺哪些（系统库）
-    var systemMissing: [String] { systemServices.filter { !systemExisting.contains($0) } }
-    /// 两个库加起来还有没有活干
-    var hasWork: Bool { !missing.isEmpty || !systemMissing.isEmpty }
+    func declaredServices(in db: TCCDB) -> [String] { db == .system ? systemServices : services }
+
+    func permissions(in db: TCCDB) -> AutoPermissions { db == .system ? systemExisting : existing }
+
+    func pendingServices(in db: TCCDB) -> [String] {
+        let grants = permissions(in: db)
+        return declaredServices(in: db).filter {
+            !grants.allowed.contains($0) || grants.needsRefresh($0, updatedAt: updatedAt)
+        }
+    }
+
+    var pendingCount: Int { pendingServices(in: .user).count + pendingServices(in: .system).count }
 }
 
 enum AutoGrant {
@@ -94,6 +112,21 @@ enum AutoGrant {
 
     static func bundleID(of bundle: String) -> String? {
         plist(bundle + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String
+    }
+
+    /// 安装器可能保留构建时的修改时间，因此也检查文件状态时间。
+    /// 资源签名可识别只更新签名资源的安装包。
+    static func bundleUpdatedAt(_ path: String, executable: String?) -> Int64 {
+        var files = [path + "/Contents/Info.plist", path + "/Contents/_CodeSignature/CodeResources"]
+        if let executable, !executable.isEmpty, !executable.contains("/") {
+            files.append(path + "/Contents/MacOS/" + executable)
+        }
+        return files.reduce(0) { latest, file in
+            var attributes = stat()
+            guard stat(file, &attributes) == 0 else { return latest }
+            return max(latest, Int64(attributes.st_mtimespec.tv_sec),
+                       Int64(attributes.st_ctimespec.tv_sec), Int64(attributes.st_birthtimespec.tv_sec))
+        }
     }
 
     /// 惰性补签名信息。
@@ -294,7 +327,7 @@ enum AutoGrant {
         }
 
         // 主 App + 其内部子组件
-        var targets: [AutoTarget] = []
+        var targetsByBundleID: [String: AutoTarget] = [:]
         var seen = Set<String>()
         func consider(_ bundle: String, _ source: String) {
             guard !seen.contains(bundle) else { return }
@@ -303,13 +336,17 @@ enum AutoGrant {
             let sysSvc = systemServices(forBundle: bundle)
             // 只要两个库里有一个有活干就收进来（旧版只看用户库，系统库服务整个被跳过）
             guard !svc.isEmpty || !sysSvc.isEmpty else { return }
-            guard let bid = bundleID(of: bundle), !bid.isEmpty else { return }
+            guard let info = plist(bundle + "/Contents/Info.plist"),
+                  let bid = info["CFBundleIdentifier"] as? String, !bid.isEmpty else { return }
+            let updatedAt = bundleUpdatedAt(bundle, executable: info["CFBundleExecutable"] as? String)
+            // 同一 Bundle ID 共用权限条目。存在多个副本时以较新的安装为准。
+            if let existing = targetsByBundleID[bid], existing.updatedAt >= updatedAt { return }
             // 签名信息先留空，真要写入时再用 enrich() 补
             // （扫描阶段对每个 App 跑 codesign 会让 36 个 App 花掉 17–21 秒）
-            targets.append(AutoTarget(path: bundle, bundleID: bid,
-                                      hasDR: false, dr: "",
-                                      services: svc, systemServices: sysSvc,
-                                      source: source))
+            targetsByBundleID[bid] = AutoTarget(path: bundle, bundleID: bid,
+                                               hasDR: false, dr: "",
+                                               services: svc, systemServices: sysSvc,
+                                               source: source, updatedAt: updatedAt)
         }
 
         for c in candidates {
@@ -318,28 +355,35 @@ enum AutoGrant {
                 consider(nested, "包内子组件（属于 \((c.path as NSString).lastPathComponent)）")
             }
         }
-        // 标出已经授权过的 —— ★ 两个库都要查：
-        //   旧版只查用户库，于是系统库里的 Accessibility / ScreenCapture 永远被算成「缺失」，
-        //   每次点一键授权都在重复劳动，而且根本写不进去。
-        let existingUser = existingGrants(db: .user)
-        let existingSystem = existingGrants(db: .system)
-        for i in targets.indices {
-            targets[i].existing = existingUser[targets[i].bundleID] ?? []
-            targets[i].systemExisting = existingSystem[targets[i].bundleID] ?? []
+        let existingUser = existingGrants(databasePath: TCCDB.user.path)
+        let existingSystem = existingGrants(databasePath: TCCDB.system.path)
+        let targets = targetsByBundleID.values.map { target in
+            var target = target
+            target.existing = existingUser[target.bundleID] ?? AutoPermissions()
+            target.systemExisting = existingSystem[target.bundleID] ?? AutoPermissions()
+            return target
         }
         return targets.sorted { $0.bundleID < $1.bundleID }
     }
 
-    /// 用户库里所有「已允许」的 (bundle id → services)
-    static func existingGrants(db: TCCDB) -> [String: Set<String>] {
-        let r = Sh.run("/usr/bin/sqlite3", ["-separator", "|", db.path,
-            "select client, service from access where client_type=0 and auth_value=2;"])
+    /// 记录允许状态和通用条目的日期。独立的自动化接收方不参与日期比较。
+    static func existingGrants(databasePath: String) -> [String: AutoPermissions] {
+        let sql = """
+            SELECT client, service, MAX(CASE WHEN auth_value=2 THEN 1 ELSE 0 END),
+                COALESCE(MAX(CASE WHEN indirect_object_identifier_type=0
+                AND indirect_object_identifier='UNUSED' THEN last_modified END), 0)
+            FROM access WHERE client_type=0 GROUP BY client, service;
+            """
+        let r = Sh.run("/usr/bin/sqlite3", ["-readonly", "-separator", "|", databasePath, sql])
         guard r.status == 0 else { return [:] }
-        var out: [String: Set<String>] = [:]
+        var out: [String: AutoPermissions] = [:]
         for line in r.out.split(separator: "\n") {
-            let f = line.split(separator: "|", maxSplits: 1).map(String.init)
-            guard f.count == 2 else { continue }
-            out[f[0], default: []].insert(f[1])
+            let f = line.split(separator: "|", maxSplits: 3).map(String.init)
+            guard f.count == 4, let timestamp = Int64(f[3]) else { continue }
+            out[f[0], default: AutoPermissions()].standardModifiedAt[f[1]] = timestamp
+            if f[2] == "1" {
+                out[f[0], default: AutoPermissions()].allowed.insert(f[1])
+            }
         }
         return out
     }
@@ -349,41 +393,54 @@ enum AutoGrant {
     struct BatchResult {
         var granted = 0
         var failed = 0
-        var skipped = 0
         var log: [String] = []
+    }
+
+    static func permissionSQL(for target: AutoTarget, service: String, db: TCCDB, csreqPath: String?) -> String {
+        if target.permissions(in: db).needsRefresh(service, updatedAt: target.updatedAt) {
+            return TCCCore.revokeThenGrantSQL(service: service, client: target.bundleID,
+                                             clientType: 0, csreqPath: csreqPath)
+        }
+        if let csreqPath {
+            return TCCCore.grantSQL(service: service, client: target.bundleID, clientType: 0, csreqPath: csreqPath)
+        }
+        return TCCCore.grantSQLNoCsreq(service: service, client: target.bundleID, clientType: 0)
     }
 
     /// 一次事务写完所有条目，只备份一次、只重启一次 tccd
     static func applyBatch(_ items: [AutoTarget], db: TCCDB, needAdmin: Bool = false) -> BatchResult {
         var res = BatchResult()
-        var sql = "BEGIN;\n"
+        var sql = "BEGIN IMMEDIATE;\n"
         var tmps: [String] = []
 
         for var t in items {
-            // 系统库那趟只写 systemServices，用户库那趟只写 services ——
-            // 混着写会往库里塞无效条目（tccd 根本不看另一个库里的同名服务）。
-            let svcList = (db == .system) ? t.systemServices : t.services
+            let svcList = t.pendingServices(in: db)
             guard !svcList.isEmpty else { continue }
             if t.dr.isEmpty { enrich(&t) }   // 单个补（调用方通常已用 enrichAll 并行补过）
             var csreqPath: String? = nil
             if t.hasDR {
                 let (blob, note) = TCCCore.makeCsreq(dr: t.dr)
-                if let blob {
-                    let p = NSTemporaryDirectory() + "tccauto-\(UUID().uuidString).bin"
-                    if (try? blob.write(to: URL(fileURLWithPath: p))) != nil {
-                        csreqPath = p
-                        tmps.append(p)
-                    }
-                } else {
-                    res.log.append("⚠️ \(t.displayName)：\(note)")
+                guard let blob, blob.starts(with: [0xfa, 0xde, 0x0c, 0x00]) else {
+                    res.failed += svcList.count
+                    res.log.append("✗ \(t.displayName)：\(note)")
+                    continue
+                }
+                let path = NSTemporaryDirectory() + "tccauto-\(UUID().uuidString).bin"
+                do {
+                    try blob.write(to: URL(fileURLWithPath: path), options: .atomic)
+                    csreqPath = path
+                    tmps.append(path)
+                } catch {
+                    res.failed += svcList.count
+                    res.log.append("✗ \(t.displayName)：\(error.localizedDescription)")
+                    continue
                 }
             }
             for s in svcList {
-                sql += csreqPath != nil
-                    ? TCCCore.grantSQL(service: s, client: t.bundleID, clientType: 0, csreqPath: csreqPath!)
-                    : TCCCore.grantSQLNoCsreq(service: s, client: t.bundleID, clientType: 0)
+                sql += permissionSQL(for: t, service: s, db: db, csreqPath: csreqPath) + "\n"
                 res.granted += 1
-                res.log.append("+ \(t.displayName)  [\(t.bundleID)]  \(s)"
+                let action = t.permissions(in: db).needsRefresh(s, updatedAt: t.updatedAt) ? "重授" : "补齐"
+                res.log.append("+ \(action) \(t.displayName)  [\(t.bundleID)]  \(s)"
                                + (csreqPath != nil ? "" : "   (csreq 留空)"))
             }
         }
@@ -392,7 +449,7 @@ enum AutoGrant {
         defer { for p in tmps { try? FileManager.default.removeItem(atPath: p) } }
 
         if res.granted == 0 {
-            res.log.append("没有需要写入的条目")
+            if res.failed == 0 { res.log.append("没有需要写入的条目") }
             return res
         }
 
@@ -407,7 +464,7 @@ enum AutoGrant {
 
         let r = TCCCore.apply(sql: sql, db: db, needAdmin: needAdmin)
         if r.status != 0 {
-            res.failed = res.granted
+            res.failed += res.granted
             res.granted = 0
             res.log.append("✗ 写入失败：\(r.combined)")
             return res

@@ -384,6 +384,23 @@ enum TCCCore {
         """
     }
 
+    /// Replace the standard permission row for a target and service.
+    /// The caller owns the surrounding transaction so this can be combined with
+    /// other grants in a batch without introducing nested transactions.
+    static func revokeThenGrantSQL(service: String, client: String, clientType: Int,
+                                   csreqPath: String?) -> String {
+        let grant = csreqPath.map {
+            grantSQL(service: service, client: client, clientType: clientType, csreqPath: $0)
+        } ?? grantSQLNoCsreq(service: service, client: client, clientType: clientType)
+
+        return """
+        DELETE FROM access
+        WHERE service=\(q(service)) AND client=\(q(client)) AND client_type=\(clientType)
+          AND indirect_object_identifier_type=0 AND indirect_object_identifier='UNUSED';
+        \(grant)
+        """
+    }
+
     static func revokeSQL(service: String, client: String, clientType: Int) -> String {
         "DELETE FROM access WHERE service=\(q(service)) AND client=\(q(client)) AND client_type=\(clientType);"
     }

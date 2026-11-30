@@ -12,8 +12,8 @@ func usage() -> Never {
     用法：
       tcchelper-cli services                              列出系统认识的全部服务
       tcchelper-cli computer-use [--apply] [--app PATH]   检测 Computer Use；--apply 补齐两项系统权限
-      tcchelper-cli auto [--root DIR]... [--apply]        自动扫描并授权（默认只预演）
-                       [--no-launchd] [--no-running] [--service kTCCServiceX]
+      tcchelper-cli auto [--root DIR]... [--apply]        自动补齐或刷新授权（默认只预演）
+                       [--db user|system] [--no-launchd] [--no-running] [--service kTCCServiceX]
       tcchelper-cli inspect  <App>                        看目标 App 的 bundle id / 签名
       tcchelper-cli list     <App> [--db user|system]     列出该 App 的条目
       tcchelper-cli dry      <App> <service> [--db ...]   预演（不写库）
@@ -129,46 +129,50 @@ case "auto":
     print("（扫描用时 \(scanSec)s）")
     print()
 
-    let tEnrich = Date()
-    targets = AutoGrant.enrichAll(targets)
-    let enrichSec = String(format: "%.1f", Date().timeIntervalSince(tEnrich))
-    print("（签名检查用时 \(enrichSec)s）")
-    print()
     if let onlyService {
         targets = targets.map { t in
             var t = t
-            t.services = t.services.filter { $0 == onlyService }
+            if db == .system {
+                t.systemServices = t.systemServices.filter { $0 == onlyService }
+            } else {
+                t.services = t.services.filter { $0 == onlyService }
+            }
             return t
-        }.filter { !$0.services.isEmpty }
+        }
     }
+    targets = targets.filter { !$0.declaredServices(in: db).isEmpty }
 
     if targets.isEmpty {
         print("没找到需要授权的 App（都没有声明 usage description，或服务名系统不认识）。")
         exit(0)
     }
 
+    let tEnrich = Date()
+    targets = AutoGrant.enrichAll(targets)
+    let enrichSec = String(format: "%.1f", Date().timeIntervalSince(tEnrich))
+    print("（签名检查用时 \(enrichSec)s）")
+    print()
+
     var nSvc = 0
     for t in targets {
-        let miss = t.missing
-        // 签名已在上面用 enrichAll 并行补过
+        let pending = t.pendingServices(in: db)
+        let grants = t.permissions(in: db)
         print("● \(t.displayName)")
         print("    bundle id : \(t.bundleID)")
         print("    路径      : \(t.path)")
         print("    来源      : \(t.source)")
-        let sig: String
-        if miss.isEmpty {
-            sig = "（已授权，未检查）"
-        } else {
-            sig = t.hasDR ? "有显式 DR（csreq 会生成）" : "无显式 DR（csreq 留空）"
-        }
+        let sig = t.hasDR ? "有显式 DR（csreq 会生成）" : "无显式 DR（csreq 留空）"
         print("    签名      : \(sig)")
-        print("    需要      : \(t.services.joined(separator: ", "))")
-        if !miss.isEmpty {
-            print("    还缺      : \(miss.joined(separator: ", "))")
-        } else {
-            print("    还缺      : （都已授权）")
+        let declared = t.declaredServices(in: db)
+        print("    需要      : \(declared.joined(separator: ", "))")
+        if pending.isEmpty {
+            print("    待处理    : （都已授权）")
         }
-        nSvc += t.services.count
+        for service in pending {
+            let action = grants.needsRefresh(service, updatedAt: t.updatedAt) ? "重授" : "补齐"
+            print("    \(action)      : \(service)")
+        }
+        nSvc += declared.count
     }
     print()
     print("共 \(targets.count) 个 App / \(nSvc) 条权限。")
@@ -177,7 +181,7 @@ case "auto":
         print("（这是预演；加 --apply 才真正写入）")
         exit(0)
     }
-    let todo = targets.filter { !$0.missing.isEmpty }
+    let todo = targets.filter { !$0.pendingServices(in: db).isEmpty }
     print("开始写入 \(todo.count) 个 App …")
     let res = AutoGrant.applyBatch(todo, db: db)
     for l in res.log { print("  \(l)") }

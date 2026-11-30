@@ -175,24 +175,47 @@ final class AdvancedModel: ObservableObject {
     }
 
     func pickRunning(t: (String) -> String) {
+        var seenPaths = Set<String>()
         let apps = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular || $0.bundleIdentifier != nil }
-            .compactMap { a -> (String, String)? in
-                guard let b = a.bundleURL?.path, let id = a.bundleIdentifier else { return nil }
-                return (b, id)
+            .compactMap { application -> (path: String, name: String, icon: NSImage)? in
+                guard application.activationPolicy == .regular,
+                      let bundleURL = application.bundleURL,
+                      bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame,
+                      let bundleID = application.bundleIdentifier,
+                      !bundleID.isEmpty,
+                      seenPaths.insert(bundleURL.path).inserted else { return nil }
+
+                let path = bundleURL.path
+                let fallbackName = bundleURL.deletingPathExtension().lastPathComponent
+                let localizedName = application.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return (path,
+                        localizedName.isEmpty ? fallbackName : localizedName,
+                        application.icon ?? NSWorkspace.shared.icon(forFile: path))
             }
-            .sorted { $0.1 < $1.1 }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
 
         let alert = NSAlert()
         alert.messageText = t("runningTitle")
         alert.informativeText = t("runningInfo")
         let pop = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 420, height: 26))
-        for (p, id) in apps {
-            pop.addItem(withTitle: id)
-            pop.lastItem?.representedObject = p
+        if apps.isEmpty {
+            pop.addItem(withTitle: t("runningNone"))
+            pop.isEnabled = false
+        } else {
+            let appsByName = Dictionary(grouping: apps, by: \.name)
+            for app in apps {
+                let title = (appsByName[app.name]?.count ?? 0) > 1
+                    ? "\(app.name) (\(app.path))" : app.name
+                pop.addItem(withTitle: title)
+                if let icon = app.icon.copy() as? NSImage {
+                    icon.size = NSSize(width: 20, height: 20)
+                    pop.lastItem?.image = icon
+                }
+                pop.lastItem?.representedObject = app.path
+            }
         }
         alert.accessoryView = pop
-        alert.addButton(withTitle: t("ok"))
+        alert.addButton(withTitle: t("ok")).isEnabled = !apps.isEmpty
         alert.addButton(withTitle: t("cancel"))
         if alert.runModal() == .alertFirstButtonReturn,
            let p = pop.selectedItem?.representedObject as? String {
@@ -234,22 +257,39 @@ final class AdvancedModel: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async {
             var csreqPath: String?
+            defer {
+                if let p = csreqPath { try? FileManager.default.removeItem(atPath: p) }
+            }
             if target.hasDR {
-                let (data, _) = TCCCore.makeCsreq(dr: target.dr)
-                if let data {
-                    let p = NSTemporaryDirectory() + "tcchelper-blob-\(UUID().uuidString).bin"
-                    if (try? data.write(to: URL(fileURLWithPath: p))) != nil { csreqPath = p }
+                let (data, note) = TCCCore.makeCsreq(dr: target.dr)
+                guard let data, data.starts(with: [0xfa, 0xde, 0x0c, 0x00]) else {
+                    DispatchQueue.main.async {
+                        self.busy = false
+                        self.notice = Notice(key: "writeFailed", detail: note, ok: false)
+                    }
+                    return
+                }
+                let path = NSTemporaryDirectory() + "tcchelper-blob-\(UUID().uuidString).bin"
+                do {
+                    try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                    csreqPath = path
+                } catch {
+                    DispatchQueue.main.async {
+                        self.busy = false
+                        self.notice = Notice(key: "writeFailed", detail: error.localizedDescription, ok: false)
+                    }
+                    return
                 }
             }
             // ★ 系统库是 root:wheel，用户态 cp 必然失败 ⇒ 交给提权脚本自己备份
             let backedUp = (database == .system) ? true : (TCCCore.backup(database) != nil)
 
-            let sql = csreqPath != nil
-                ? TCCCore.grantSQL(service: svc, client: client, clientType: ct, csreqPath: csreqPath!)
-                : TCCCore.grantSQLNoCsreq(service: svc, client: client, clientType: ct)
+            let sql = "BEGIN IMMEDIATE;\n"
+                + TCCCore.revokeThenGrantSQL(service: svc, client: client, clientType: ct,
+                                             csreqPath: csreqPath)
+                + "\nCOMMIT;\n"
 
             let r = TCCCore.apply(sql: sql, db: database, needAdmin: false)
-            if let p = csreqPath { try? FileManager.default.removeItem(atPath: p) }
 
             var n: Notice
             if r.status != 0 {

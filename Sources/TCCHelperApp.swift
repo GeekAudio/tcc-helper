@@ -17,6 +17,7 @@ enum GrantStage: Equatable {
     case scanning
     case applying
     case done(apps: Int, granted: Int)
+    case partial(granted: Int, failed: Int)
     case nothing
     case failed(String)
 }
@@ -26,7 +27,7 @@ final class GrantModel: ObservableObject {
     @Published var stage: GrantStage = .idle
     @Published var progress: Double = 0
     @Published var pendingApps = 0
-    @Published var pendingMissing = 0
+    @Published var pendingPermissions = 0
 
     private var ticker: Timer?
 
@@ -42,7 +43,7 @@ final class GrantModel: ObservableObject {
         stage = .scanning
         progress = 0
         pendingApps = 0
-        pendingMissing = 0
+        pendingPermissions = 0
         startTicker()
 
         Task { [weak self] in
@@ -54,11 +55,9 @@ final class GrantModel: ObservableObject {
             }.value
 
             guard let self else { return }
-            // ★ 两个库都算：旧版只看 missing（用户库），系统库的辅助功能 /
-            //   系统音频录制永远漏掉 —— 这正是「授权完还是一堆缺失」的直接原因。
-            let todo = found.filter { $0.hasWork }
+            let todo = found.filter { $0.pendingCount > 0 }
             self.pendingApps = todo.count
-            self.pendingMissing = todo.reduce(0) { $0 + $1.missing.count + $1.systemMissing.count }
+            self.pendingPermissions = todo.reduce(0) { $0 + $1.pendingCount }
 
             if todo.isEmpty {
                 self.finish(.nothing)
@@ -81,7 +80,7 @@ final class GrantModel: ObservableObject {
             var lastLog = res.log.last ?? ""
 
             // 第二趟：系统库（辅助功能 / 系统音频录制），一次提权批量写完
-            let sysTodo = enriched.filter { !$0.systemMissing.isEmpty }
+            let sysTodo = enriched.filter { !$0.pendingServices(in: .system).isEmpty }
             if !sysTodo.isEmpty {
                 // 进入第二阶段：进度跳一档，配合状态行提示「可能要输密码」
                 withAnimation(.easeInOut(duration: 0.45)) {
@@ -97,6 +96,8 @@ final class GrantModel: ObservableObject {
 
             if granted == 0 && failed > 0 {
                 self.finish(.failed(lastLog))
+            } else if failed > 0 {
+                self.finish(.partial(granted: granted, failed: failed))
             } else {
                 self.finish(.done(apps: todo.count, granted: granted))
             }
@@ -143,7 +144,7 @@ struct GrantButton: View {
         switch model.stage {
         case .done, .nothing:
             return [Color(red: 0.24, green: 0.76, blue: 0.50), Color(red: 0.09, green: 0.60, blue: 0.44)]
-        case .failed:
+        case .failed, .partial:
             return [Color(red: 0.94, green: 0.40, blue: 0.36), Color(red: 0.78, green: 0.22, blue: 0.26)]
         default:
             return [Color(red: 0.36, green: 0.51, blue: 0.99), Color(red: 0.56, green: 0.34, blue: 0.95)]
@@ -301,7 +302,7 @@ struct GrantButton: View {
                 Text(lang.t("nothingShort"))
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .opacity(0.92)
-            case .failed:
+            case .failed, .partial:
                 Image(systemName: "exclamationmark")
                     .font(.system(size: 42, weight: .bold))
                 Text(lang.t("retry"))
@@ -475,7 +476,7 @@ struct RootView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             case .applying:
-                Text(lang.f("foundHint", model.pendingApps, model.pendingMissing))
+                Text(lang.f("foundHint", model.pendingApps, model.pendingPermissions))
                     .font(.system(size: 12, weight: .medium))
                 Text(lang.t("applyingHint"))
                     .font(.system(size: 10.5))
@@ -487,6 +488,10 @@ struct RootView: View {
                 Text(lang.f("doneHint", apps, granted))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color(red: 0.10, green: 0.55, blue: 0.38))
+            case .partial(let granted, let failed):
+                Text(lang.f("partialHint", granted, failed))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
             case .nothing:
                 Text(lang.t("allGoodHint"))
                     .font(.system(size: 11))
