@@ -24,11 +24,11 @@ TCC Helper 反过来做：读每个 App 的 `Info.plist`，反推它声明了哪
 
 **Computer Use 授权**会分别检查 Skydive 和 Codex Computer Use 的辅助功能、屏幕录制权限。两者都在时默认显示 Skydive。支持自定义 `CODEX_HOME`，也能找到未运行的组件。
 
-- 选中 Skydive 后点「补齐权限」，或从主界面点「一键授权」。工具会打开缺失权限对应的系统设置，请在其中启用 Skydive。工具最多复查两分钟，先检查录屏，再检查辅助功能。超时后可点「补齐权限」继续。两项均已允许时会显示确认结果。
-- 旧版 Computer Use 组件保留原来的管理员授权、备份与签名回读流程。应用内逐项批准仍由 ChatGPT / Codex 管理。
+- 选中 Skydive 后点「补齐权限」，或从主界面点「一键授权」。在管理员验证对话框确认后，工具会备份系统权限数据库、写入授权并回读核对应用签名。
+- Skydive 和旧版 Computer Use 使用同一套授权流程，各自绑定应用签名。应用内逐项批准由 ChatGPT / Codex 管理。
 - 自动扫描会列出声明了 `NSScreenCaptureUsageDescription` 且仍需系统确认的应用。这些待确认项不计入写入成功数。
 
-DMG 包含 Intel / Apple Silicon 通用版 App 和 CLI。多个组件共存时，`--apply` 需用 `--app` 指定目标。Skydive 缺少权限时打开系统设置并返回退出码 3，确认后可再次检测。
+DMG 包含 Intel / Apple Silicon 通用版 App 和 CLI。多个组件共存时，`--apply` 需用 `--app` 指定目标。两个组件都通过管理员验证完成授权。
 
 ```sh
 ./tcchelper-cli computer-use
@@ -96,10 +96,10 @@ then writes the corresponding rows into the TCC database.
 - **Advanced** lets you pick the database, target app and service. The running-app picker displays
   foreground apps by icon and name. Grant revokes and rewrites the selected permission in one transaction.
 - **Authorize Computer Use** checks Skydive and Codex Computer Use separately, including stopped apps and custom `CODEX_HOME` locations. Skydive is selected first when both are present.
-- **Grant Permissions** or **Grant All** opens System Settings for missing Skydive permissions. Enable Skydive in macOS. TCC Helper checks for up to two minutes, starting with Screen Recording and moving on to Accessibility if needed. Click **Grant Permissions** again if the check times out. The legacy helper retains its backup and verification flow.
+- Use **Grant Permissions** or **Grant All** for Skydive. After administrator authentication, TCC Helper backs up the system permissions database, grants access, and verifies the recorded app signature. The legacy helper uses the same authorization flow with its own app signature.
 - Scans list apps with `NSScreenCaptureUsageDescription` awaiting system confirmation separately from successful writes.
 
-The DMG includes a universal app and CLI. With multiple components, specify `--app` for `--apply`. When Skydive needs approval, the CLI opens System Settings and exits with code 3. Run the check again after confirming.
+The DMG includes a universal app and CLI. With multiple components, specify `--app` for `--apply`. Both components use administrator authentication when granting permissions.
 
 ```sh
 ./tcchelper-cli computer-use

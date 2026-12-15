@@ -11,19 +11,12 @@ enum ComputerUse {
     struct Status {
         var path: String?
         var client: String?
-        var isSkydive: Bool { client == skydiveID }
         var readable = false
         var granted: Set<String> = []
-        var nextPermission: String? {
-            guard readable, isSkydive else { return nil }
-            return requiredServices.reversed().first { !granted.contains($0) }
-        }
         var ready: Bool { client != nil && readable && Set(requiredServices).isSubset(of: granted) }
     }
 
     enum Failure: String {
-        case settings = "cuSettingsFailed"
-        case settingsTimeout = "cuSettingsTimeout"
         case notFound = "cuNotFound"
         case unsigned = "cuUnsigned"
         case signature = "cuSignatureFailed"
@@ -108,11 +101,11 @@ enum ComputerUse {
 
     /// 只补电脑操作必需的两项系统权限，不附带通讯录、日历或完全磁盘访问。
     static func authorize(path: String) -> AuthorizationResult {
-        guard let bundleID = identifier(at: path), bundleID == legacyID else {
+        guard let bundleID = identifier(at: path) else {
             return AuthorizationResult(status: Status(path: nil), failure: .notFound)
         }
         let info = TCCCore.inspect(path: path)
-        guard info.hasDR else {
+        guard hasValidSignature(path: path, info: info, identifier: bundleID) else {
             return AuthorizationResult(status: status(path: path), failure: .unsigned)
         }
         let (blob, note) = TCCCore.makeCsreq(dr: info.dr)
@@ -137,17 +130,26 @@ enum ComputerUse {
         }
         _ = TCCCore.restartTCCD(needAdmin: false)
         let after = status(path: path)
-        // 不只看进程返回值：确认允许状态和实际写入的签名同时匹配。
-        let hex = blob.map { String(format: "%02X", $0) }.joined()
-        let services = requiredServices.map { "'\($0)'" }.joined(separator: ",")
-        let verified = Sh.run("/usr/bin/sqlite3", ["-readonly", TCCDB.system.path,
-            "SELECT count(*) FROM access WHERE client='\(bundleID)' AND client_type=0 "
-            + "AND indirect_object_identifier='UNUSED' AND auth_value=2 "
-            + "AND service IN (\(services)) AND hex(csreq)='\(hex)';"])
-        guard after.ready, verified.status == 0,
-              Int(verified.out.trimmingCharacters(in: .whitespacesAndNewlines)) == requiredServices.count else {
+        guard after.ready,
+              verifiedServices(client: bundleID, services: requiredServices, csreq: blob) == Set(requiredServices) else {
             return AuthorizationResult(status: after, failure: .verification)
         }
         return AuthorizationResult(status: after)
+    }
+
+    static func hasValidSignature(path: String, info: AppInfo, identifier: String) -> Bool {
+        info.bundleID == identifier && info.hasDR
+            && Sh.run("/usr/bin/codesign", ["--verify", "--strict", path]).status == 0
+    }
+
+    static func verifiedServices(client: String, services: [String], csreq: Data,
+                                 databasePath: String = TCCDB.system.path) -> Set<String> {
+        guard identifiers.contains(client) else { return [] }
+        let hex = csreq.map { String(format: "%02X", $0) }.joined()
+        let result = Sh.run("/usr/bin/sqlite3", ["-readonly", databasePath,
+            "SELECT service FROM access WHERE client='\(client)' AND client_type=0 "
+            + "AND indirect_object_identifier='UNUSED' AND auth_value=2 AND hex(csreq)='\(hex)';"])
+        guard result.status == 0 else { return [] }
+        return Set(result.out.split(separator: "\n").map(String.init)).intersection(services)
     }
 }

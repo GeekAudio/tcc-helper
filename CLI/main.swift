@@ -12,7 +12,7 @@ func usage() -> Never {
 
     用法：
       tcchelper-cli services                              列出系统认识的全部服务
-      tcchelper-cli computer-use [--apply] [--app PATH]   分组件检测；Skydive 通过系统设置确认
+      tcchelper-cli computer-use [--apply] [--app PATH]   分组件检测或备份并授权
       tcchelper-cli auto [--root DIR]... [--apply]        自动补齐或刷新授权（默认只预演）
                        [--db user|system] [--no-launchd] [--no-running] [--no-helpers]
                        [--service kTCCServiceX]
@@ -82,23 +82,13 @@ case "computer-use":
     }
     if !has("--apply") {
         statuses.forEach(printStatus)
-        print("（仅检测。Skydive 在系统设置中确认权限，使用 --app 可指定单个组件。）")
+        print("（仅检测。使用 --apply 授权，--app 可指定单个组件。）")
         exit(statuses.allSatisfy(\.readable) ? 0 : 1)
     }
     guard statuses.count == 1 else {
         statuses.forEach(printStatus)
         print("检测到多个组件，请用 --app 指定要处理的组件。")
         exit(2)
-    }
-    if first.isSkydive {
-        printStatus(first)
-        guard first.readable else { print("无法读取系统权限，请检查完全磁盘访问权限。"); exit(1) }
-        guard let service = first.nextPermission
-        else { exit(0) }
-        guard let url = ComputerUse.settingsURL(for: service), NSWorkspace.shared.open(url)
-        else { print("无法打开系统设置。"); exit(1) }
-        print("请在系统设置中允许 Skydive，再运行检测确认。尚未完成授权。")
-        exit(3)
     }
     let result = ComputerUse.authorize(path: path)
     printStatus(result.status)

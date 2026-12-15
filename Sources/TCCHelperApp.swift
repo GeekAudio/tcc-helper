@@ -411,7 +411,6 @@ struct RootView: View {
     @State private var showLang = false
     @State private var showComputerUse = false
     @State private var showReview = false
-    @State private var requestSkydive = false
 
     var body: some View {
         ZStack {
@@ -425,7 +424,6 @@ struct RootView: View {
                     .padding(.top, 12)
                 Spacer(minLength: 6)
                 Button {
-                    requestSkydive = false
                     showComputerUse = true
                 } label: {
                     Label(lang.t("cuEntry"), systemImage: "desktopcomputer")
@@ -443,18 +441,8 @@ struct RootView: View {
         .sheet(isPresented: $showAdvanced) {
             AdvancedView().environmentObject(lang)
         }
-        .onChange(of: model.stage) { stage in
-            switch stage {
-            case .done, .nothing:
-                if model.review.contains(where: { $0.bundleID == ComputerUse.skydiveID }) {
-                    requestSkydive = true
-                    showComputerUse = true
-                }
-            default: break
-            }
-        }
         .sheet(isPresented: $showComputerUse, onDismiss: refreshReview) {
-            ComputerUseView(startRequest: requestSkydive).environmentObject(lang)
+            ComputerUseView().environmentObject(lang)
         }
     }
 

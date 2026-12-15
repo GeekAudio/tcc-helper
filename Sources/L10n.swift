@@ -43,10 +43,6 @@ enum CopyTable {
         // Computer Use
         "cuEntry":          "Computer Use 授权",
         "cuComponent":      "组件",
-        "cuPending":        "等待系统确认「%@」…",
-        "cuSettingsHint":   "请在系统设置中启用 Skydive。列表中没有 Skydive 时，点「＋」并选取上方路径中的应用。",
-        "cuSettingsFailed": "无法打开系统设置，请前往「隐私与安全性」检查对应权限。",
-        "cuSettingsTimeout": "仍有权限待确认。可点「补齐权限」继续，或在系统设置中确认后点「重新检测」。",
         "settingsPending":  "待确认",
         "settingsReview":   "在系统设置中确认权限（%d 个应用）",
         "cuSubtitle":       "修复 ChatGPT / Codex 的电脑操作权限",
@@ -158,10 +154,6 @@ enum CopyTable {
         // Computer Use
         "cuEntry":          "Authorize Computer Use",
         "cuComponent":      "Component",
-        "cuPending":        "Waiting for macOS to confirm %@…",
-        "cuSettingsHint":   "Enable Skydive in System Settings. If it is missing from the list, click + and select the app at the path above.",
-        "cuSettingsFailed": "Open Privacy & Security in System Settings to check this permission.",
-        "cuSettingsTimeout": "Some permissions still need confirmation. Click Grant Permissions to continue, or confirm in System Settings and click Check Again.",
         "settingsPending":  "Review",
         "settingsReview":   "Review permissions in Settings (%d apps)",
         "cuSubtitle":       "Repair desktop access for ChatGPT / Codex",

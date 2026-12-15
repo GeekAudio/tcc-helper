@@ -200,7 +200,7 @@ enum AutoGrant {
     }
 
     private static func systemServices(info: [String: Any], helperID: String?) -> [String] {
-        guard helperID != ComputerUse.skydiveID else { return [] }
+        if helperID != nil { return ComputerUse.requiredServices }
         let known = Set(ServiceCatalog.systemServices())
         var out: [String] = []
         for (key, service) in systemUsageMap {
@@ -208,24 +208,15 @@ enum AutoGrant {
             guard known.isEmpty || known.contains(service) else { continue }
             if !out.contains(service) { out.append(service) }
         }
-        // Computer Use 不通过 usage description 声明这两项，必须识别真正的 helper。
-        if helperID == ComputerUse.legacyID {
-            for service in ComputerUse.requiredServices where !out.contains(service) {
-                if known.isEmpty || known.contains(service) { out.append(service) }
-            }
-        }
         return out
     }
 
     static func settingsServices(forBundle bundle: String, system: [String]) -> [String] {
         guard let info = plist(bundle + "/Contents/Info.plist") else { return [] }
-        return settingsServices(info: info, helperID: ComputerUse.identifier(at: bundle, info: info), system: system)
+        return settingsServices(info: info, system: system)
     }
 
-    private static func settingsServices(info: [String: Any], helperID: String?, system: [String]) -> [String] {
-        if helperID == ComputerUse.skydiveID {
-            return ComputerUse.requiredServices
-        }
+    private static func settingsServices(info: [String: Any], system: [String]) -> [String] {
         guard !system.contains("kTCCServiceScreenCapture"),
               let usage = info["NSScreenCaptureUsageDescription"] as? String,
               !usage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
@@ -375,7 +366,7 @@ enum AutoGrant {
             let helperID = ComputerUse.identifier(at: bundle, info: info)
             let svc = helperID == ComputerUse.skydiveID ? [] : services(info: info)
             let sysSvc = systemServices(info: info, helperID: helperID)
-            let settings = settingsServices(info: info, helperID: helperID, system: sysSvc)
+            let settings = settingsServices(info: info, system: sysSvc)
             guard !svc.isEmpty || !sysSvc.isEmpty || !settings.isEmpty else { return }
             let updatedAt = bundleUpdatedAt(bundle, executable: info["CFBundleExecutable"] as? String)
             // 同一 Bundle ID 共用权限条目。存在多个副本时以较新的安装为准。
@@ -450,12 +441,26 @@ enum AutoGrant {
         var res = BatchResult()
         var sql = "BEGIN IMMEDIATE;\n"
         var tmps: [String] = []
+        var computerUseWrites: [(target: AutoTarget, services: [String], csreq: Data)] = []
+        defer { for path in tmps { try? FileManager.default.removeItem(atPath: path) } }
 
         for var t in items {
             let svcList = t.pendingServices(in: db)
             guard !svcList.isEmpty else { continue }
             if t.dr.isEmpty && t.drImplicit.isEmpty { enrich(&t) }
             var csreqPath: String? = nil
+            let isComputerUse = db == .system && ComputerUse.identifiers.contains(t.bundleID)
+            if isComputerUse {
+                let signature = TCCCore.inspect(path: t.path)
+                guard ComputerUse.identifier(at: t.path) == t.bundleID,
+                      ComputerUse.hasValidSignature(path: t.path, info: signature, identifier: t.bundleID) else {
+                    res.failed += svcList.count
+                    res.log.append("✗ \(t.displayName)：缺少有效的应用签名")
+                    continue
+                }
+                t.dr = signature.dr
+                t.hasDR = true
+            }
             let requirement = t.requirementForGrant(in: db)
             if !requirement.isEmpty {
                 let (blob, note) = TCCCore.makeCsreq(dr: requirement)
@@ -469,6 +474,9 @@ enum AutoGrant {
                     try blob.write(to: URL(fileURLWithPath: path), options: .atomic)
                     csreqPath = path
                     tmps.append(path)
+                    if isComputerUse {
+                        computerUseWrites.append((t, svcList, blob))
+                    }
                 } catch {
                     res.failed += svcList.count
                     res.log.append("✗ \(t.displayName)：\(error.localizedDescription)")
@@ -484,8 +492,6 @@ enum AutoGrant {
             }
         }
         sql += "COMMIT;\n"
-
-        defer { for p in tmps { try? FileManager.default.removeItem(atPath: p) } }
 
         if res.granted == 0 {
             if res.failed == 0 { res.log.append("没有需要写入的条目") }
@@ -512,6 +518,16 @@ enum AutoGrant {
         // 原因：用户域里 kickstart 是实测有效的路径（pid 438 → 3275），
         // 而 root 在提权脚本里操作 gui/<uid> 域没实测过，双保险。
         _ = TCCCore.restartTCCD(needAdmin: false)
+        for write in computerUseWrites {
+            let verified = ComputerUse.verifiedServices(client: write.target.bundleID,
+                                                        services: write.services, csreq: write.csreq)
+            let unverified = write.services.filter { !verified.contains($0) }
+            if !unverified.isEmpty {
+                res.granted -= unverified.count
+                res.failed += unverified.count
+                res.log.append("✗ \(write.target.displayName)：未能回读确认 \(unverified.joined(separator: ", "))")
+            }
+        }
         res.log.append("✓ 共写入 \(res.granted) 条")
         return res
     }

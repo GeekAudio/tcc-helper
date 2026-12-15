@@ -76,16 +76,18 @@ check(AutoGrant.settingsServices(forBundle: screen, system: []) == ["kTCCService
       "a screen recording declaration alone is visible for review")
 check(AutoGrant.settingsServices(forBundle: screen, system: ["kTCCServiceScreenCapture"]).isEmpty,
       "overlapping audio and screen declarations are not duplicated")
-check(AutoGrant.systemServices(forBundle: sky).isEmpty &&
-      AutoGrant.settingsServices(forBundle: sky, system: []) == ComputerUse.requiredServices,
-      "Skydive permissions are reviewed in System Settings, separate from the legacy write queue")
+check(AutoGrant.systemServices(forBundle: sky) == ComputerUse.requiredServices &&
+      AutoGrant.settingsServices(forBundle: sky, system: ComputerUse.requiredServices).isEmpty,
+      "Skydive participates in one-click system authorization with no settings review")
+check(ComputerUse.authorize(path: sky).failure == .unsigned,
+      "Skydive reaches the same signature checks as the legacy helper")
 var skyTarget = AutoTarget(path: sky, bundleID: ComputerUse.skydiveID, hasDR: false, dr: "",
-                           services: [], source: "fixture", settingsServices: ComputerUse.requiredServices)
+                           services: [], systemServices: ComputerUse.requiredServices, source: "fixture")
 skyTarget.systemExisting.allowed = ["kTCCServiceAccessibility"]
-check(skyTarget.pendingSettings == ["kTCCServiceScreenCapture"] && skyTarget.pendingCount == 0,
-      "only Screen Recording needs review when Accessibility is already allowed")
+check(skyTarget.pendingServices(in: .system) == ["kTCCServiceScreenCapture"] && skyTarget.pendingCount == 1,
+      "one-click authorization includes Skydive's missing Screen Recording permission")
 skyTarget.systemExisting.allowed.insert("kTCCServiceScreenCapture")
-check(skyTarget.pendingSettings.isEmpty, "review clears once screen recording is allowed")
+check(skyTarget.pendingCount == 0, "a second scan skips up-to-date Skydive permissions")
 
 let db = root + "/permissions.db"
 let setup = Sh.run("/usr/bin/sqlite3", [db, "CREATE TABLE access(service TEXT, client TEXT, client_type INTEGER, "
@@ -105,11 +107,6 @@ check(!ComputerUse.status(path: helper, databasePath: root + "/absent.db").reada
       "unreadable database is distinct from ready")
 check(!fm.fileExists(atPath: root + "/absent.db"), "status inspection never creates a missing database")
 
-let bothMissing = ComputerUse.Status(path: sky, client: ComputerUse.skydiveID, readable: true)
-check(bothMissing.nextPermission == "kTCCServiceScreenCapture", "request starts with Screen Recording")
-var partial = bothMissing
-partial.granted = ["kTCCServiceScreenCapture"]
-check(partial.nextPermission == "kTCCServiceAccessibility", "request advances only to the remaining permission")
 let skySetup = Sh.run("/usr/bin/sqlite3", [db, """
 INSERT INTO access VALUES('kTCCServiceAccessibility','com.openai.sky.dive',0,2,'UNUSED');
 INSERT INTO access VALUES('kTCCServiceScreenCapture','com.openai.sky.dive',1,2,'UNUSED');
@@ -117,12 +114,25 @@ INSERT INTO access VALUES('kTCCServiceScreenCapture','com.openai.sky.dive',0,2,'
 INSERT INTO access VALUES('kTCCServiceScreenCapture','com.openai.sky.dive',0,0,'UNUSED');
 """])
 let skyStatus = ComputerUse.status(path: sky, databasePath: db)
-check(skySetup.status == 0 && skyStatus.nextPermission == "kTCCServiceScreenCapture" && skyStatus.isSkydive && !skyStatus.ready
+check(skySetup.status == 0 && skyStatus.client == ComputerUse.skydiveID && !skyStatus.ready
       && skyStatus.granted == ["kTCCServiceAccessibility"] && ComputerUse.status(path: helper, databasePath: db).ready,
       "legacy, host, path and directed records never satisfy Skydive Screen Recording")
 _ = Sh.run("/usr/bin/sqlite3", [db, "UPDATE access SET auth_value=2 WHERE client='com.openai.sky.dive';"])
-check(ComputerUse.status(path: sky, databasePath: db).ready && ComputerUse.status(path: sky, databasePath: db).nextPermission == nil, "Skydive refresh reads its own updated status")
+check(ComputerUse.status(path: sky, databasePath: db).ready, "Skydive refresh reads its own updated status")
 check(!ComputerUse.status(path: host, databasePath: db).readable, "unknown app cannot inherit a helper status")
+
+let signatureSetup = Sh.run("/usr/bin/sqlite3", [db, """
+ALTER TABLE access ADD COLUMN csreq BLOB;
+UPDATE access SET csreq=X'AA';
+UPDATE access SET csreq=X'BB' WHERE client='com.openai.sky.dive' AND service='kTCCServiceScreenCapture'
+    AND client_type=0 AND indirect_object_identifier='UNUSED';
+"""])
+check(signatureSetup.status == 0 && ComputerUse.verifiedServices(client: ComputerUse.skydiveID,
+    services: ComputerUse.requiredServices, csreq: Data([0xaa]), databasePath: db) == ["kTCCServiceAccessibility"],
+    "authorization readback rejects a stale signature despite matching path or directed records")
+check(ComputerUse.verifiedServices(client: ComputerUse.skydiveID,
+    services: ComputerUse.requiredServices, csreq: Data([0xbb]), databasePath: db) == ["kTCCServiceScreenCapture"],
+    "authorization readback recognizes the signed Skydive recording grant")
 
 // 用临时库运行与提权完全相同的写入脚本，验证事务失败不会被重启命令掩盖。
 let backup = root + "/backup's file.db"
