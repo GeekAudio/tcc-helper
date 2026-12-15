@@ -42,6 +42,13 @@ enum CopyTable {
 
         // Computer Use
         "cuEntry":          "Computer Use 授权",
+        "cuComponent":      "组件",
+        "cuOneClick":       "一键申请授权",
+        "cuPending":        "等待系统确认「%@」…",
+        "cuSettingsHint":   "只申请缺少的权限。请在系统设置中确认 Skydive 的开关，授权后自动复查。",
+        "cuSettingsFailed": "无法打开系统设置，请前往「隐私与安全性」检查对应权限。",
+        "settingsPending":  "待确认",
+        "settingsReview":   "在系统设置中确认权限（%d 个应用）",
         "cuSubtitle":       "修复 ChatGPT / Codex 的电脑操作权限",
         "cuAccessibility":  "辅助功能 · 点击与输入",
         "cuScreenCapture":  "屏幕录制 · 查看应用界面",
@@ -150,6 +157,13 @@ enum CopyTable {
     static let en: [String: String] = [
         // Computer Use
         "cuEntry":          "Authorize Computer Use",
+        "cuComponent":      "Component",
+        "cuOneClick":       "Request Access",
+        "cuPending":        "Waiting for macOS to confirm %@…",
+        "cuSettingsHint":   "Only missing permissions are requested. Enable Skydive in System Settings. TCC Helper checks the result automatically.",
+        "cuSettingsFailed": "Open Privacy & Security in System Settings to check this permission.",
+        "settingsPending":  "Review",
+        "settingsReview":   "Review permissions in Settings (%d apps)",
         "cuSubtitle":       "Repair desktop access for ChatGPT / Codex",
         "cuAccessibility":  "Accessibility · click and type",
         "cuScreenCapture":  "Screen Recording · view apps",

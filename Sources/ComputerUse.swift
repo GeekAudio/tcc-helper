@@ -3,17 +3,26 @@ import Foundation
 import AppKit
 
 enum ComputerUse {
-    static let bundleID = "com.openai.sky.CUAService"
+    static let legacyID = "com.openai.sky.CUAService"
+    static let skydiveID = "com.openai.sky.dive"
+    static let identifiers = [skydiveID, legacyID]
     static let requiredServices = ["kTCCServiceAccessibility", "kTCCServiceScreenCapture"]
 
     struct Status {
         var path: String?
+        var client: String?
+        var isSkydive: Bool { client == skydiveID }
         var readable = false
         var granted: Set<String> = []
-        var ready: Bool { path != nil && readable && Set(requiredServices).isSubset(of: granted) }
+        var nextPermission: String? {
+            guard readable, isSkydive else { return nil }
+            return requiredServices.reversed().first { !granted.contains($0) }
+        }
+        var ready: Bool { client != nil && readable && Set(requiredServices).isSubset(of: granted) }
     }
 
     enum Failure: String {
+        case settings = "cuSettingsFailed"
         case notFound = "cuNotFound"
         case unsigned = "cuUnsigned"
         case signature = "cuSignatureFailed"
@@ -28,12 +37,28 @@ enum ComputerUse {
         var succeeded: Bool { failure == nil && status.ready }
     }
 
-    static func isHelper(at path: String) -> Bool {
-        guard let info = AutoGrant.plist(path + "/Contents/Info.plist"),
-              info["CFBundleIdentifier"] as? String == bundleID,
+    static func identifier(at path: String) -> String? {
+        guard let info = AutoGrant.plist(path + "/Contents/Info.plist") else { return nil }
+        return identifier(at: path, info: info)
+    }
+
+    static func identifier(at path: String, info: [String: Any]) -> String? {
+        guard let id = info["CFBundleIdentifier"] as? String, identifiers.contains(id),
               let executable = info["CFBundleExecutable"] as? String,
-              !executable.isEmpty, !executable.contains("/") else { return false }
-        return FileManager.default.isExecutableFile(atPath: path + "/Contents/MacOS/" + executable)
+              !executable.isEmpty, !executable.contains("/"),
+              FileManager.default.isExecutableFile(atPath: path + "/Contents/MacOS/" + executable)
+        else { return nil }
+        return id
+    }
+
+    static func settingsURL(for service: String) -> URL? {
+        let pane: String
+        switch service {
+        case "kTCCServiceScreenCapture": pane = "Privacy_ScreenCapture"
+        case "kTCCServiceAccessibility": pane = "Privacy_Accessibility"
+        default: return nil
+        }
+        return URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)
     }
 
     /// 不依赖应用正在运行，也不依赖易变的应用名称；兼容自定义 CODEX_HOME。
@@ -41,44 +66,48 @@ enum ComputerUse {
         home: String = NSHomeDirectory(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
         runningPaths: [String] = NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path },
-        registeredPath: String? = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.path
+        registeredPaths: [String] = identifiers.compactMap {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)?.path
+        }
     ) -> [String] {
         var candidates = runningPaths
-        if let registeredPath { candidates.append(registeredPath) }
+
         var dirs: [String] = []
         if let customHome = environment["CODEX_HOME"], !customHome.isEmpty {
-            dirs.append((customHome as NSString).expandingTildeInPath + "/computer-use")
+            let base = (customHome as NSString).expandingTildeInPath
+            dirs += [base + "/skydive", base + "/computer-use"]
         }
-        dirs += [home + "/.codex/computer-use", "/Applications", home + "/Applications"]
+        dirs += [home + "/.codex/skydive", home + "/.codex/computer-use", "/Applications", home + "/Applications"]
         for dir in dirs {
             for name in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where name.hasSuffix(".app") {
                 candidates.append(dir + "/" + name)
             }
         }
-        var seen = Set<String>()
-        return candidates.compactMap { path in
-            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
-            guard seen.insert(resolved).inserted, isHelper(at: resolved) else { return nil }
-            return resolved
+        // 保留每个客户端的首个副本。运行中和 CODEX_HOME 下的副本优先于旧注册路径。
+        var paths: [String: String] = [:]
+        for path in candidates + registeredPaths {
+            guard path.hasSuffix(".app"), let id = identifier(at: path), paths[id] == nil else { continue }
+            paths[id] = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
         }
+        return identifiers.compactMap { paths[$0] }
     }
 
     static func status(path: String?, databasePath: String = TCCDB.system.path) -> Status {
-        var status = Status(path: path)
-        guard path != nil else { return status }
+        guard let path, let bundleID = identifier(at: path) else { return Status(path: nil) }
+        var status = Status(path: path, client: bundleID)
         let query = "SELECT service FROM access WHERE client='\(bundleID)' AND client_type=0 "
             + "AND indirect_object_identifier='UNUSED' AND auth_value=2;"
         let result = Sh.run("/usr/bin/sqlite3", ["-readonly", databasePath, query])
         status.readable = result.status == 0
         if status.readable {
-            status.granted = Set(result.out.split(separator: "\n").map(String.init))
+            status.granted = Set(result.out.split(separator: "\n").map(String.init)).intersection(requiredServices)
         }
         return status
     }
 
     /// 只补电脑操作必需的两项系统权限，不附带通讯录、日历或完全磁盘访问。
     static func authorize(path: String) -> AuthorizationResult {
-        guard isHelper(at: path) else {
+        guard let bundleID = identifier(at: path), bundleID == legacyID else {
             return AuthorizationResult(status: Status(path: nil), failure: .notFound)
         }
         let info = TCCCore.inspect(path: path)

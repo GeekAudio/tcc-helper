@@ -2,6 +2,7 @@
 // 用途：验证 + 脚本化（GUI 点不了的地方用它）
 
 import Foundation
+import AppKit
 
 let argv = Array(CommandLine.arguments.dropFirst())
 
@@ -11,7 +12,7 @@ func usage() -> Never {
 
     用法：
       tcchelper-cli services                              列出系统认识的全部服务
-      tcchelper-cli computer-use [--apply] [--app PATH]   检测 Computer Use；--apply 补齐两项系统权限
+      tcchelper-cli computer-use [--apply] [--app PATH]   分组件检测；Skydive 通过系统设置确认
       tcchelper-cli auto [--root DIR]... [--apply]        自动补齐或刷新授权（默认只预演）
                        [--db user|system] [--no-launchd] [--no-running] [--no-helpers]
                        [--service kTCCServiceX]
@@ -63,14 +64,16 @@ func clientOf(_ info: AppInfo) -> (String, Int) {
 switch cmd {
 
 case "computer-use":
-    let path = flag("--app") ?? ComputerUse.discover().first
-    guard let path, ComputerUse.isHelper(at: path) else {
-        print("未找到 Computer Use 组件。请先在 ChatGPT / Codex 中安装并启用 Computer Use。")
+    if has("--app") && flag("--app") == nil { usage() }
+    let paths = flag("--app").map { [$0] } ?? ComputerUse.discover()
+    let statuses = paths.map { ComputerUse.status(path: $0) }.filter { $0.client != nil }
+    guard let first = statuses.first, let path = first.path else {
+        print("未找到有效的 Skydive 或 Computer Use 组件，请检查安装位置。")
         exit(1)
     }
     func printStatus(_ status: ComputerUse.Status) {
-        print("目标    : \(path)")
-        print("client  : \(ComputerUse.bundleID)")
+        print("目标    : \(status.path ?? "")")
+        print("client  : \(status.client ?? "")")
         print("数据库  : \(TCCDB.system.path)")
         for service in ComputerUse.requiredServices {
             let state = !status.readable ? "无法读取" : status.granted.contains(service) ? "已允许" : "待授权"
@@ -78,9 +81,24 @@ case "computer-use":
         }
     }
     if !has("--apply") {
-        printStatus(ComputerUse.status(path: path))
-        print("（这是检测；加 --apply 才授权，仅处理辅助功能和屏幕录制）")
-        exit(0)
+        statuses.forEach(printStatus)
+        print("（仅检测。Skydive 在系统设置中确认权限，使用 --app 可指定单个组件。）")
+        exit(statuses.allSatisfy(\.readable) ? 0 : 1)
+    }
+    guard statuses.count == 1 else {
+        statuses.forEach(printStatus)
+        print("检测到多个组件，请用 --app 指定要处理的组件。")
+        exit(2)
+    }
+    if first.isSkydive {
+        printStatus(first)
+        guard first.readable else { print("无法读取系统权限，请检查完全磁盘访问权限。"); exit(1) }
+        guard let service = first.nextPermission
+        else { exit(0) }
+        guard let url = ComputerUse.settingsURL(for: service), NSWorkspace.shared.open(url)
+        else { print("无法打开系统设置。"); exit(1) }
+        print("请在系统设置中允许 Skydive，再运行检测确认。尚未完成授权。")
+        exit(3)
     }
     let result = ComputerUse.authorize(path: path)
     printStatus(result.status)
@@ -137,13 +155,24 @@ case "auto":
             var t = t
             if db == .system {
                 t.systemServices = t.systemServices.filter { $0 == onlyService }
+                t.settingsServices = t.settingsServices.filter { $0 == onlyService }
             } else {
                 t.services = t.services.filter { $0 == onlyService }
             }
             return t
         }
     }
+    let settingsTargets = db == .system ? targets.filter { !$0.settingsServices.isEmpty } : []
+    let review = settingsTargets.filter { !$0.pendingSettings.isEmpty }
+    for t in settingsTargets where t.pendingSettings.isEmpty {
+        print("系统设置已允许：\(t.displayName) [\(t.bundleID)] \(t.settingsServices.joined(separator: ", "))")
+    }
+    for t in review {
+        print("需在系统设置确认：\(t.displayName) [\(t.bundleID)] \(t.pendingSettings.joined(separator: ", "))")
+        print("  \(t.path)")
+    }
     targets = targets.filter { !$0.declaredServices(in: db).isEmpty }
+    if targets.isEmpty && !settingsTargets.isEmpty { exit(has("--apply") && !review.isEmpty ? 3 : 0) }
 
     if targets.isEmpty {
         print("没找到需要授权的 App（都没有声明 usage description，或服务名系统不认识）。")
@@ -190,7 +219,7 @@ case "auto":
     print("开始写入 \(todo.count) 个 App …")
     let res = AutoGrant.applyBatch(todo, db: db)
     for l in res.log { print("  \(l)") }
-    exit(res.failed > 0 ? 1 : 0)
+    exit(res.failed > 0 ? 1 : (review.isEmpty ? 0 : 3))
 
 case "inspect":
     guard pos.count >= 2 else { usage() }

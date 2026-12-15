@@ -22,8 +22,8 @@ func fixture(_ path: String, id: String, descriptions: [String: String] = [:]) t
 }
 
 let helper = root + "/home/.codex/computer-use/Renamed Helper.app"
-try fixture(helper, id: ComputerUse.bundleID)
-check(ComputerUse.isHelper(at: helper), "helper identified without relying on its filename")
+try fixture(helper, id: ComputerUse.legacyID)
+check(ComputerUse.identifier(at: helper) == ComputerUse.legacyID, "helper identified without relying on its filename")
 check(Set(AutoGrant.systemServices(forBundle: helper)) == Set(ComputerUse.requiredServices),
       "helper without usage descriptions still needs both system permissions")
 check(AutoGrant.services(forBundle: helper).isEmpty, "dedicated profile adds no unrelated user permissions")
@@ -32,7 +32,7 @@ check(ComputerUse.authorize(path: helper).failure == .unsigned,
 
 let host = root + "/ChatGPT.app"
 try fixture(host, id: "com.openai.codex")
-check(!ComputerUse.isHelper(at: host), "host app cannot be mistaken for the actual helper")
+check(ComputerUse.identifier(at: host) == nil, "host app cannot be mistaken for the actual helper")
 check(AutoGrant.systemServices(forBundle: host).isEmpty, "host app receives no Computer Use preset")
 let rejected = ComputerUse.authorize(path: host)
 check(rejected.failure == .notFound, "invalid authorization target rejected before touching a database")
@@ -44,34 +44,85 @@ check(AutoGrant.systemServices(forBundle: audio) == ["kTCCServiceScreenCapture"]
 check(AutoGrant.services(forBundle: audio) == ["kTCCServiceAudioCapture"],
       "existing user audio permission detection preserved")
 
-let found = ComputerUse.discover(home: root + "/home", environment: [:], runningPaths: [], registeredPath: nil)
+let found = ComputerUse.discover(home: root + "/home", environment: [:], runningPaths: [], registeredPaths: [])
 check(found == [helper], "stopped helper discovered under the default home")
 let custom = root + "/custom/computer-use/ChatGPT Computer Use.app"
-try fixture(custom, id: ComputerUse.bundleID)
+try fixture(custom, id: ComputerUse.legacyID)
 let customFound = ComputerUse.discover(home: root + "/empty", environment: ["CODEX_HOME": root + "/custom"],
-                                      runningPaths: [], registeredPath: nil)
+                                      runningPaths: [], registeredPaths: [])
 check(customFound == [custom], "custom CODEX_HOME is supported without a running app")
 let deduplicated = ComputerUse.discover(home: root + "/home", environment: [:],
-                                       runningPaths: [helper, helper], registeredPath: helper)
+                                       runningPaths: [helper, helper], registeredPaths: [helper])
 check(deduplicated == [helper], "running, registered and on-disk discoveries are deduplicated")
+
+let sky = root + "/home/.codex/skydive/Skydive.app"
+try fixture(sky, id: ComputerUse.skydiveID, descriptions: ["NSScreenCaptureUsageDescription": "View apps"])
+let both = ComputerUse.discover(home: root + "/home", environment: [:], runningPaths: [helper],
+                                registeredPaths: [host, helper, sky])
+check(both == [sky, helper], "Skydive and the legacy helper are independent even when both are installed")
+let customSky = root + "/custom/skydive/Renamed.app"
+try fixture(customSky, id: ComputerUse.skydiveID)
+check(ComputerUse.discover(home: root + "/home", environment: ["CODEX_HOME": root + "/custom"],
+                           runningPaths: [], registeredPaths: [sky]) == [customSky, custom],
+      "custom home takes priority over other installed copies")
+check(ComputerUse.discover(home: root + "/home", environment: [:], runningPaths: [helper, customSky, sky],
+                           registeredPaths: []) == [customSky, helper], "running copy takes priority for each ID")
+check(ComputerUse.settingsURL(for: "kTCCServiceScreenCapture")?.query == "Privacy_ScreenCapture"
+      && ComputerUse.settingsURL(for: "kTCCServiceAccessibility")?.query == "Privacy_Accessibility"
+      && ComputerUse.settingsURL(for: "kTCCServiceMicrophone") == nil, "only the two matching settings panes are offered")
+let screen = root + "/Screen.app"
+try fixture(screen, id: "org.example.screen", descriptions: ["NSScreenCaptureUsageDescription": "View"])
+check(AutoGrant.settingsServices(forBundle: screen, system: []) == ["kTCCServiceScreenCapture"],
+      "a screen recording declaration alone is visible for review")
+check(AutoGrant.settingsServices(forBundle: screen, system: ["kTCCServiceScreenCapture"]).isEmpty,
+      "overlapping audio and screen declarations are not duplicated")
+check(AutoGrant.systemServices(forBundle: sky).isEmpty &&
+      AutoGrant.settingsServices(forBundle: sky, system: []) == ComputerUse.requiredServices,
+      "Skydive permissions are reviewed in System Settings, separate from the legacy write queue")
+var skyTarget = AutoTarget(path: sky, bundleID: ComputerUse.skydiveID, hasDR: false, dr: "",
+                           services: [], source: "fixture", settingsServices: ComputerUse.requiredServices)
+skyTarget.systemExisting.allowed = ["kTCCServiceAccessibility"]
+check(skyTarget.pendingSettings == ["kTCCServiceScreenCapture"] && skyTarget.pendingCount == 0,
+      "only Screen Recording needs review when Accessibility is already allowed")
+skyTarget.systemExisting.allowed.insert("kTCCServiceScreenCapture")
+check(skyTarget.pendingSettings.isEmpty, "review clears once screen recording is allowed")
 
 let db = root + "/permissions.db"
 let setup = Sh.run("/usr/bin/sqlite3", [db, "CREATE TABLE access(service TEXT, client TEXT, client_type INTEGER, "
     + "auth_value INTEGER, indirect_object_identifier TEXT); "
-    + "INSERT INTO access VALUES('kTCCServiceAccessibility','\(ComputerUse.bundleID)',0,2,'UNUSED'); "
+    + "INSERT INTO access VALUES('kTCCServiceAccessibility','\(ComputerUse.legacyID)',0,2,'UNUSED'); "
     + "INSERT INTO access VALUES('kTCCServiceScreenCapture','com.openai.codex',0,2,'UNUSED');"])
 check(setup.status == 0, "test database created")
 let missing = ComputerUse.status(path: helper, databasePath: db)
 check(missing.readable && !missing.ready && missing.granted == ["kTCCServiceAccessibility"],
       "host permission does not satisfy a missing helper permission")
 _ = Sh.run("/usr/bin/sqlite3", [db,
-    "INSERT INTO access VALUES('kTCCServiceScreenCapture','\(ComputerUse.bundleID)',0,0,'UNUSED');"])
+    "INSERT INTO access VALUES('kTCCServiceScreenCapture','\(ComputerUse.legacyID)',0,0,'UNUSED');"])
 check(!ComputerUse.status(path: helper, databasePath: db).ready, "denied permission is not reported as ready")
-_ = Sh.run("/usr/bin/sqlite3", [db, "UPDATE access SET auth_value=2 WHERE client='\(ComputerUse.bundleID)';"])
+_ = Sh.run("/usr/bin/sqlite3", [db, "UPDATE access SET auth_value=2 WHERE client='\(ComputerUse.legacyID)';"])
 check(ComputerUse.status(path: helper, databasePath: db).ready, "both helper permissions report ready")
 check(!ComputerUse.status(path: helper, databasePath: root + "/absent.db").readable,
       "unreadable database is distinct from ready")
 check(!fm.fileExists(atPath: root + "/absent.db"), "status inspection never creates a missing database")
+
+let bothMissing = ComputerUse.Status(path: sky, client: ComputerUse.skydiveID, readable: true)
+check(bothMissing.nextPermission == "kTCCServiceScreenCapture", "request starts with Screen Recording")
+var partial = bothMissing
+partial.granted = ["kTCCServiceScreenCapture"]
+check(partial.nextPermission == "kTCCServiceAccessibility", "request advances only to the remaining permission")
+let skySetup = Sh.run("/usr/bin/sqlite3", [db, """
+INSERT INTO access VALUES('kTCCServiceAccessibility','com.openai.sky.dive',0,2,'UNUSED');
+INSERT INTO access VALUES('kTCCServiceScreenCapture','com.openai.sky.dive',1,2,'UNUSED');
+INSERT INTO access VALUES('kTCCServiceScreenCapture','com.openai.sky.dive',0,2,'another.target');
+INSERT INTO access VALUES('kTCCServiceScreenCapture','com.openai.sky.dive',0,0,'UNUSED');
+"""])
+let skyStatus = ComputerUse.status(path: sky, databasePath: db)
+check(skySetup.status == 0 && skyStatus.nextPermission == "kTCCServiceScreenCapture" && skyStatus.isSkydive && !skyStatus.ready
+      && skyStatus.granted == ["kTCCServiceAccessibility"] && ComputerUse.status(path: helper, databasePath: db).ready,
+      "legacy, host, path and directed records never satisfy Skydive Screen Recording")
+_ = Sh.run("/usr/bin/sqlite3", [db, "UPDATE access SET auth_value=2 WHERE client='com.openai.sky.dive';"])
+check(ComputerUse.status(path: sky, databasePath: db).ready && ComputerUse.status(path: sky, databasePath: db).nextPermission == nil, "Skydive refresh reads its own updated status")
+check(!ComputerUse.status(path: host, databasePath: db).readable, "unknown app cannot inherit a helper status")
 
 // 用临时库运行与提权完全相同的写入脚本，验证事务失败不会被重启命令掩盖。
 let backup = root + "/backup's file.db"

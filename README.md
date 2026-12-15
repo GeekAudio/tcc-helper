@@ -22,16 +22,17 @@ TCC Helper 反过来做：读每个 App 的 `Info.plist`，反推它声明了哪
 
 **高级模式**可以手动选择数据库、应用和权限。运行中应用列表按图标和名称显示前台应用。点击「授权」会在同一个事务内撤销并重新写入所选权限。
 
-**Computer Use 授权**——主界面点击「Computer Use 授权」，自动找到 ChatGPT / Codex 实际使用的电脑操作组件，显示并补齐**辅助功能**和**屏幕录制**权限。也会纳入「一键授权」的自动扫描，不用手动钻进隐藏目录找 helper。
+**Computer Use 授权**会分别检查 Skydive 和 Codex Computer Use 的辅助功能、屏幕录制权限。两者都在时默认显示 Skydive。支持自定义 `CODEX_HOME`，也能找到未运行的组件。
 
-专用入口只处理这两项权限，写入前自动备份系统数据库，写入后重启权限服务并回读验证。管理员验证取消、备份失败或写入失败都会提示未完成。未安装组件时，请先在 ChatGPT / Codex 中安装并启用 Computer Use；应用内的逐应用批准和浏览器扩展仍由 ChatGPT / Codex 管理。权限要求见 [OpenAI 官方文档](https://learn.chatgpt.com/docs/computer-use)。
+- 在 Skydive 页点「一键申请授权」，或从主界面点「一键授权」。如有缺项，工具会先打开对应的系统设置页面。请确认 Skydive 的开关并完成系统验证。工具最多复查两分钟，先检查录屏，再检查辅助功能。两项均已允许时不会重复申请。
+- 旧版 Computer Use 组件保留原来的管理员授权、备份与签名回读流程。应用内逐项批准仍由 ChatGPT / Codex 管理。
+- 自动扫描会列出声明了 `NSScreenCaptureUsageDescription` 且仍需系统确认的应用。这些待确认项不计入写入成功数。
 
-DMG 同时提供 Intel / Apple Silicon 通用版本的 App 和 CLI。命令行也可以单独检测或修复：
+DMG 包含 Intel / Apple Silicon 通用版 App 和 CLI。多个组件共存时，`--apply` 需用 `--app` 指定目标。Skydive 缺少权限时打开系统设置并返回退出码 3，确认后可再次检测。
 
 ```sh
-./tcchelper-cli computer-use           # 只检测，不写入
-./tcchelper-cli computer-use --apply   # 备份后补齐两项系统权限
-./tcchelper-cli computer-use --app "/自定义位置/Codex Computer Use.app" --apply
+./tcchelper-cli computer-use
+./tcchelper-cli computer-use --app "$HOME/.codex/skydive/Skydive.app" --apply
 ```
 
 ## 覆盖范围
@@ -94,22 +95,15 @@ then writes the corresponding rows into the TCC database.
   The system database asks for an admin password once.
 - **Advanced** lets you pick the database, target app and service. The running-app picker displays
   foreground apps by icon and name. Grant revokes and rewrites the selected permission in one transaction.
-- **Authorize Computer Use** — finds the actual ChatGPT / Codex desktop-control helper, shows its
-  Accessibility and Screen Recording status, and repairs these two permissions. The helper is also
-  included in Grant All, even when it is not running. Custom `CODEX_HOME` locations are supported.
+- **Authorize Computer Use** checks Skydive and Codex Computer Use separately, including stopped apps and custom `CODEX_HOME` locations. Skydive is selected first when both are present.
+- **Request Access** or **Grant All** opens System Settings for missing Skydive permissions. Confirm the switch and authenticate in macOS. TCC Helper checks for up to two minutes, starting with Screen Recording and moving on to Accessibility if needed. The legacy helper retains its backup and verification flow.
+- Scans list apps with `NSScreenCaptureUsageDescription` awaiting system confirmation separately from successful writes.
 
-The dedicated action grants only these two system permissions. It backs up the database before
-writing, restarts the permission service, and verifies the permissions and app signature afterwards.
-Cancelled authentication, backup errors and write failures are reported. Install and enable
-Computer Use in ChatGPT / Codex first; per-app approvals and browser extensions are still managed
-there. See [OpenAI's setup guide](https://learn.chatgpt.com/docs/computer-use).
-
-The DMG includes universal Intel / Apple Silicon builds of the app and CLI:
+The DMG includes a universal app and CLI. With multiple components, specify `--app` for `--apply`. When Skydive needs approval, the CLI opens System Settings and exits with code 3. Run the check again after confirming.
 
 ```sh
-./tcchelper-cli computer-use           # inspect only
-./tcchelper-cli computer-use --apply   # back up and grant both system permissions
-./tcchelper-cli computer-use --app "/custom/path/Codex Computer Use.app" --apply
+./tcchelper-cli computer-use
+./tcchelper-cli computer-use --app "$HOME/.codex/skydive/Skydive.app" --apply
 ```
 
 ### Scope

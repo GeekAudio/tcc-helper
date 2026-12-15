@@ -2,7 +2,18 @@ import SwiftUI
 
 @MainActor
 final class ComputerUseModel: ObservableObject {
-    @Published var status = ComputerUse.Status(path: nil)
+    @Published private(set) var components: [ComputerUse.Status] = []
+    @Published var selection = "" {
+        didSet {
+            if oldValue != selection { stopRequest() }
+            failure = nil
+            completed = false
+            detail = ""
+        }
+    }
+    var status: ComputerUse.Status {
+        components.first { $0.client == selection } ?? ComputerUse.Status(path: nil)
+    }
     @Published var busy = false
     @Published var checked = false
     @Published var authorizing = false
@@ -10,7 +21,7 @@ final class ComputerUseModel: ObservableObject {
     @Published var failure: ComputerUse.Failure?
     @Published var detail = ""
 
-    func refresh() {
+    func refresh(startRequest: Bool = false) {
         guard !busy else { return }
         busy = true
         authorizing = false
@@ -18,16 +29,59 @@ final class ComputerUseModel: ObservableObject {
         failure = nil
         detail = ""
         Task {
-            status = await Task.detached(priority: .userInitiated) {
-                ComputerUse.status(path: ComputerUse.discover().first)
+            let found = await Task.detached(priority: .userInitiated) {
+                ComputerUse.discover().map { ComputerUse.status(path: $0) }.filter { $0.client != nil }
             }.value
+            if !found.contains(where: { $0.client == selection }) {
+                selection = found.first?.client ?? ""
+            }
+            components = found
             checked = true
             busy = false
+            if startRequest { requestPermissions() }
+        }
+    }
+
+    private var request: Task<Void, Never>?
+    @Published private(set) var pending: String?
+
+    func stopRequest() {
+        request?.cancel()
+        request = nil
+        pending = nil
+    }
+
+    // 一次只打开一个系统面板，确认上一项后再继续。取消、超时或读库失败均不算成功。
+    func requestPermissions() {
+        guard !busy, pending == nil, let path = status.path, let first = status.nextPermission else { return }
+        failure = nil
+        pending = first
+        request = Task {
+            defer { if !Task.isCancelled { pending = nil } }
+            var opened: String?
+            for _ in 0..<60 {
+                let current = await Task.detached(priority: .utility) {
+                    ComputerUse.status(path: path)
+                }.value
+                guard !Task.isCancelled, current.isSkydive,
+                      let index = components.firstIndex(where: { $0.client == current.client }) else { return }
+                components[index] = current
+                guard let next = current.nextPermission else { return }
+                if next != opened {
+                    guard let url = ComputerUse.settingsURL(for: next), NSWorkspace.shared.open(url) else {
+                        failure = .settings
+                        return
+                    }
+                    opened = next
+                    pending = next
+                }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
         }
     }
 
     func authorize() {
-        guard !busy, let path = status.path else { return }
+        guard !busy, !status.isSkydive, let path = status.path else { return }
         busy = true
         authorizing = true
         completed = false
@@ -37,7 +91,9 @@ final class ComputerUseModel: ObservableObject {
             let result = await Task.detached(priority: .userInitiated) {
                 ComputerUse.authorize(path: path)
             }.value
-            status = result.status
+            if let index = components.firstIndex(where: { $0.client == selection }) {
+                components[index] = result.status
+            }
             failure = result.failure
             detail = result.detail
             completed = result.succeeded
@@ -51,6 +107,7 @@ struct ComputerUseView: View {
     @EnvironmentObject var lang: LangStore
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = ComputerUseModel()
+    var startRequest = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -67,17 +124,32 @@ struct ComputerUseView: View {
 
             if let path = model.status.path {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(((path as NSString).lastPathComponent as NSString).deletingPathExtension)
-                        .font(.subheadline.weight(.medium))
+                    if model.components.count > 1 {
+                        Picker(lang.t("cuComponent"), selection: $model.selection) {
+                            ForEach(model.components, id: \.client) { item in
+                                Text(URL(fileURLWithPath: item.path ?? "").deletingPathExtension().lastPathComponent)
+                                    .tag(item.client ?? "")
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(model.busy)
+                        .padding(.bottom, 6)
+                    } else {
+                        Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)
+                            .font(.subheadline.weight(.medium))
+                    }
+                    Text(model.selection).font(.caption.monospaced()).textSelection(.enabled)
                     Text(path).font(.caption2).foregroundStyle(.secondary)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
                 permission("kTCCServiceAccessibility", title: "cuAccessibility", icon: "hand.point.up.left")
                 permission("kTCCServiceScreenCapture", title: "cuScreenCapture", icon: "rectangle.dashed")
-                Text(lang.t("cuAdminHint"))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if !model.status.isSkydive || !model.status.ready {
+                    Text(lang.t(model.status.isSkydive ? "cuSettingsHint" : "cuAdminHint"))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else if model.checked {
                 Text(lang.t("cuNotFound"))
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -89,6 +161,11 @@ struct ComputerUseView: View {
                     ProgressView().controlSize(.small)
                     Text(lang.t(model.authorizing ? "cuAuthorizing" : "cuChecking")).font(.caption)
                 }
+            } else if let pending = model.pending {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(lang.f("cuPending", lang.service(pending))).font(.caption)
+                }
             } else if let failure = model.failure {
                 Text(lang.t(failure.rawValue)).font(.caption).foregroundStyle(.red)
                 if !model.detail.isEmpty {
@@ -98,6 +175,8 @@ struct ComputerUseView: View {
             } else if model.completed {
                 Label(lang.t("cuCompleted"), systemImage: "checkmark.circle.fill")
                     .font(.caption).foregroundStyle(.green)
+            } else if model.status.path != nil && !model.status.readable {
+                Text(lang.t("needFDA")).font(.caption).foregroundStyle(.secondary)
             } else if model.status.ready {
                 Label(lang.t("cuReady"), systemImage: "checkmark.circle.fill")
                     .font(.caption).foregroundStyle(.green)
@@ -107,15 +186,31 @@ struct ComputerUseView: View {
             HStack {
                 Button(lang.t("close")) { dismiss() }.disabled(model.busy)
                 Spacer()
-                Button(lang.t("cuRefresh")) { model.refresh() }.disabled(model.busy)
-                Button(lang.t(model.status.ready ? "cuRegrant" : "cuGrant")) { model.authorize() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.busy || model.status.path == nil)
+                if model.pending == nil {
+                    Button(lang.t("cuRefresh")) { model.refresh() }.disabled(model.busy)
+                }
+                if model.status.isSkydive {
+                    if model.pending != nil {
+                        Button(lang.t("cancel"), action: model.stopRequest)
+                    } else if !model.status.ready {
+                        Button(lang.t("cuOneClick"), action: model.requestPermissions)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.busy || !model.status.readable)
+                    }
+                } else if model.status.path != nil {
+                    Button(lang.t(model.status.ready ? "cuRegrant" : "cuGrant"), action: model.authorize)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.busy)
+                }
             }
         }
         .padding(24)
         .frame(width: 480)
-        .task { model.refresh() }
+        .task { model.refresh(startRequest: startRequest) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if model.status.isSkydive && model.pending == nil { model.refresh() }
+        }
+        .onDisappear { model.stopRequest() }
         .interactiveDismissDisabled(model.busy)
     }
 

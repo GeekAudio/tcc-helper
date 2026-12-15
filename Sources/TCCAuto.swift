@@ -35,11 +35,15 @@ struct AutoTarget: Identifiable {
     var existing = AutoPermissions()
     var systemExisting = AutoPermissions()
     var selected: Bool = true
+    // 录屏声明单独提示用户在系统设置确认，不加入批量写入队列。
+    var settingsServices: [String] = []
 
     var displayName: String { ((path as NSString).lastPathComponent as NSString).deletingPathExtension }
     func declaredServices(in db: TCCDB) -> [String] { db == .system ? systemServices : services }
 
     func permissions(in db: TCCDB) -> AutoPermissions { db == .system ? systemExisting : existing }
+
+    var pendingSettings: [String] { settingsServices.filter { !systemExisting.allowed.contains($0) } }
 
     func pendingServices(in db: TCCDB) -> [String] {
         let grants = permissions(in: db)
@@ -174,6 +178,10 @@ enum AutoGrant {
 
     static func services(forBundle bundle: String) -> [String] {
         guard let info = plist(bundle + "/Contents/Info.plist") else { return [] }
+        return services(info: info)
+    }
+
+    private static func services(info: [String: Any]) -> [String] {
         let known = Set(ServiceCatalog.systemServices())
         var out: [String] = []
         for (key, service) in usageMap {
@@ -188,6 +196,11 @@ enum AutoGrant {
     /// 同一个 App 需要在**系统库**里补的服务
     static func systemServices(forBundle bundle: String) -> [String] {
         guard let info = plist(bundle + "/Contents/Info.plist") else { return [] }
+        return systemServices(info: info, helperID: ComputerUse.identifier(at: bundle, info: info))
+    }
+
+    private static func systemServices(info: [String: Any], helperID: String?) -> [String] {
+        guard helperID != ComputerUse.skydiveID else { return [] }
         let known = Set(ServiceCatalog.systemServices())
         var out: [String] = []
         for (key, service) in systemUsageMap {
@@ -196,12 +209,27 @@ enum AutoGrant {
             if !out.contains(service) { out.append(service) }
         }
         // Computer Use 不通过 usage description 声明这两项，必须识别真正的 helper。
-        if ComputerUse.isHelper(at: bundle) {
+        if helperID == ComputerUse.legacyID {
             for service in ComputerUse.requiredServices where !out.contains(service) {
                 if known.isEmpty || known.contains(service) { out.append(service) }
             }
         }
         return out
+    }
+
+    static func settingsServices(forBundle bundle: String, system: [String]) -> [String] {
+        guard let info = plist(bundle + "/Contents/Info.plist") else { return [] }
+        return settingsServices(info: info, helperID: ComputerUse.identifier(at: bundle, info: info), system: system)
+    }
+
+    private static func settingsServices(info: [String: Any], helperID: String?, system: [String]) -> [String] {
+        if helperID == ComputerUse.skydiveID {
+            return ComputerUse.requiredServices
+        }
+        guard !system.contains("kTCCServiceScreenCapture"),
+              let usage = info["NSScreenCaptureUsageDescription"] as? String,
+              !usage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        return ["kTCCServiceScreenCapture"]
     }
 
     // MARK: 路径 → 所属 .app
@@ -342,12 +370,13 @@ enum AutoGrant {
         func consider(_ bundle: String, _ source: String) {
             guard !seen.contains(bundle) else { return }
             seen.insert(bundle)
-            let svc = services(forBundle: bundle)
-            let sysSvc = systemServices(forBundle: bundle)
-            // 只要两个库里有一个有活干就收进来（旧版只看用户库，系统库服务整个被跳过）
-            guard !svc.isEmpty || !sysSvc.isEmpty else { return }
             guard let info = plist(bundle + "/Contents/Info.plist"),
                   let bid = info["CFBundleIdentifier"] as? String, !bid.isEmpty else { return }
+            let helperID = ComputerUse.identifier(at: bundle, info: info)
+            let svc = helperID == ComputerUse.skydiveID ? [] : services(info: info)
+            let sysSvc = systemServices(info: info, helperID: helperID)
+            let settings = settingsServices(info: info, helperID: helperID, system: sysSvc)
+            guard !svc.isEmpty || !sysSvc.isEmpty || !settings.isEmpty else { return }
             let updatedAt = bundleUpdatedAt(bundle, executable: info["CFBundleExecutable"] as? String)
             // 同一 Bundle ID 共用权限条目。存在多个副本时以较新的安装为准。
             if let existing = targetsByBundleID[bid], existing.updatedAt >= updatedAt { return }
@@ -356,7 +385,7 @@ enum AutoGrant {
             targetsByBundleID[bid] = AutoTarget(path: bundle, bundleID: bid,
                                                hasDR: false, dr: "",
                                                services: svc, systemServices: sysSvc,
-                                               source: source, updatedAt: updatedAt)
+                                               source: source, updatedAt: updatedAt, settingsServices: settings)
         }
 
         for c in candidates {

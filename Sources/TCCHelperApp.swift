@@ -26,6 +26,7 @@ enum GrantStage: Equatable {
 final class GrantModel: ObservableObject {
     @Published var stage: GrantStage = .idle
     @Published var progress: Double = 0
+    @Published var review: [AutoTarget] = []
     @Published var pendingApps = 0
     @Published var pendingPermissions = 0
 
@@ -40,6 +41,7 @@ final class GrantModel: ObservableObject {
 
     func run() {
         guard !busy else { return }
+        review = []
         stage = .scanning
         progress = 0
         pendingApps = 0
@@ -55,6 +57,7 @@ final class GrantModel: ObservableObject {
             }.value
 
             guard let self else { return }
+            self.review = found.filter { !$0.pendingSettings.isEmpty }
             let todo = found.filter { $0.pendingCount > 0 }
             self.pendingApps = todo.count
             self.pendingPermissions = todo.reduce(0) { $0 + $1.pendingCount }
@@ -143,6 +146,7 @@ struct GrantButton: View {
     private var palette: [Color] {
         switch model.stage {
         case .done, .nothing:
+            if !model.review.isEmpty { return [.orange, .brown] }
             return [Color(red: 0.24, green: 0.76, blue: 0.50), Color(red: 0.09, green: 0.60, blue: 0.44)]
         case .failed, .partial:
             return [Color(red: 0.94, green: 0.40, blue: 0.36), Color(red: 0.78, green: 0.22, blue: 0.26)]
@@ -290,16 +294,16 @@ struct GrantButton: View {
                     Dots(t: t)
                 }
             case .done(_, let granted):
-                Image(systemName: "checkmark")
+                Image(systemName: model.review.isEmpty ? "checkmark" : "gearshape")
                     .font(.system(size: 38, weight: .bold))
                     .transition(.scale(scale: 0.4).combined(with: .opacity))
                 Text(lang.f("doneShort", granted))
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .opacity(0.92)
             case .nothing:
-                Image(systemName: "checkmark")
+                Image(systemName: model.review.isEmpty ? "checkmark" : "gearshape")
                     .font(.system(size: 38, weight: .bold))
-                Text(lang.t("nothingShort"))
+                Text(lang.t(model.review.isEmpty ? "nothingShort" : "settingsPending"))
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .opacity(0.92)
             case .failed, .partial:
@@ -406,6 +410,8 @@ struct RootView: View {
     @State private var showAdvanced = false
     @State private var showLang = false
     @State private var showComputerUse = false
+    @State private var showReview = false
+    @State private var requestSkydive = false
 
     var body: some View {
         ZStack {
@@ -419,6 +425,7 @@ struct RootView: View {
                     .padding(.top, 12)
                 Spacer(minLength: 6)
                 Button {
+                    requestSkydive = false
                     showComputerUse = true
                 } label: {
                     Label(lang.t("cuEntry"), systemImage: "desktopcomputer")
@@ -436,8 +443,33 @@ struct RootView: View {
         .sheet(isPresented: $showAdvanced) {
             AdvancedView().environmentObject(lang)
         }
-        .sheet(isPresented: $showComputerUse) {
-            ComputerUseView().environmentObject(lang)
+        .onChange(of: model.stage) { stage in
+            switch stage {
+            case .done, .nothing:
+                if model.review.contains(where: { $0.bundleID == ComputerUse.skydiveID }) {
+                    requestSkydive = true
+                    showComputerUse = true
+                }
+            default: break
+            }
+        }
+        .sheet(isPresented: $showComputerUse, onDismiss: refreshReview) {
+            ComputerUseView(startRequest: requestSkydive).environmentObject(lang)
+        }
+    }
+
+    private func refreshReview() {
+        guard !model.review.isEmpty else { return }
+        Task {
+            let grants = await Task.detached(priority: .utility) {
+                AutoGrant.existingGrants(databasePath: TCCDB.system.path)
+            }.value
+            guard !model.busy else { return }
+            model.review = model.review.compactMap { item in
+                var updated = item
+                updated.systemExisting = grants[item.bundleID] ?? AutoPermissions()
+                return updated.pendingSettings.isEmpty ? nil : updated
+            }
         }
     }
 
@@ -493,15 +525,40 @@ struct RootView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
             case .nothing:
-                Text(lang.t("allGoodHint"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                if model.review.isEmpty {
+                    Text(lang.t("allGoodHint"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             case .failed:
                 Text(lang.t("failedHint"))
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
+            }
+            if !model.busy && !model.review.isEmpty {
+                Button(lang.f("settingsReview", model.review.count)) { showReview = true }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .popover(isPresented: $showReview) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                ForEach(model.review) { app in
+                                    HStack {
+                                        Text(app.displayName).lineLimit(1).help(app.path)
+                                        Spacer()
+                                        ForEach(app.pendingSettings, id: \.self) { service in
+                                            if let url = ComputerUse.settingsURL(for: service) {
+                                                Link(lang.service(service), destination: url)
+                                            }
+                                        }
+                                    }
+                                }
+                            }.padding()
+                        }
+                        .frame(width: 350, height: min(300, CGFloat(model.review.count) * 36 + 24))
+                    }
             }
         }
         .animation(.easeInOut(duration: 0.2), value: model.stage)
