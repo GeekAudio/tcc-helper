@@ -21,25 +21,29 @@ final class ComputerUseModel: ObservableObject {
     @Published var failure: ComputerUse.Failure?
     @Published var detail = ""
 
-    func refresh(startRequest: Bool = false) {
-        guard !busy else { return }
+    func refresh(clearFailure: Bool = true) {
+        Task { await refreshComponents(clearFailure: clearFailure) }
+    }
+
+    func refreshComponents(startRequest: Bool = false, clearFailure: Bool = true) async {
+        guard !busy, pending == nil else { return }
         busy = true
         authorizing = false
         completed = false
-        failure = nil
         detail = ""
-        Task {
-            let found = await Task.detached(priority: .userInitiated) {
-                ComputerUse.discover().map { ComputerUse.status(path: $0) }.filter { $0.client != nil }
-            }.value
-            if !found.contains(where: { $0.client == selection }) {
-                selection = found.first?.client ?? ""
-            }
-            components = found
-            checked = true
-            busy = false
-            if startRequest { requestPermissions() }
+        if clearFailure { failure = nil }
+        let found = await Task.detached(priority: .userInitiated) {
+            ComputerUse.discover().map { ComputerUse.status(path: $0) }.filter { $0.client != nil }
+        }.value
+        busy = false
+        guard !Task.isCancelled else { return }
+        if !found.contains(where: { $0.client == selection }) {
+            selection = found.first?.client ?? ""
         }
+        components = found
+        checked = true
+        if status.ready { failure = nil }
+        if startRequest { requestPermissions() }
     }
 
     private var request: Task<Void, Never>?
@@ -52,21 +56,37 @@ final class ComputerUseModel: ObservableObject {
     }
 
     // 一次只打开一个系统面板，确认上一项后再继续。取消、超时或读库失败均不算成功。
-    func requestPermissions() {
+    private func requestPermissions() {
         guard !busy, pending == nil, let path = status.path, let first = status.nextPermission else { return }
         failure = nil
         pending = first
         request = Task {
-            defer { if !Task.isCancelled { pending = nil } }
+            defer {
+                if !Task.isCancelled {
+                    request = nil
+                    pending = nil
+                }
+            }
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(120)
             var opened: String?
-            for _ in 0..<60 {
+            while !Task.isCancelled {
                 let current = await Task.detached(priority: .utility) {
                     ComputerUse.status(path: path)
                 }.value
-                guard !Task.isCancelled, current.isSkydive,
-                      let index = components.firstIndex(where: { $0.client == current.client }) else { return }
+                guard !Task.isCancelled else { return }
+                guard current.isSkydive else {
+                    stopRequest()
+                    refresh()
+                    return
+                }
+                guard let index = components.firstIndex(where: { $0.client == current.client }) else { return }
                 components[index] = current
                 guard let next = current.nextPermission else { return }
+                guard clock.now < deadline else {
+                    failure = .settingsTimeout
+                    return
+                }
                 if next != opened {
                     guard let url = ComputerUse.settingsURL(for: next), NSWorkspace.shared.open(url) else {
                         failure = .settings
@@ -75,13 +95,17 @@ final class ComputerUseModel: ObservableObject {
                     opened = next
                     pending = next
                 }
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                do { try await clock.sleep(until: min(clock.now + .seconds(2), deadline)) } catch { return }
             }
         }
     }
 
     func authorize() {
-        guard !busy, !status.isSkydive, let path = status.path else { return }
+        guard !busy, pending == nil, let path = status.path else { return }
+        if status.isSkydive {
+            requestPermissions()
+            return
+        }
         busy = true
         authorizing = true
         completed = false
@@ -189,26 +213,20 @@ struct ComputerUseView: View {
                 if model.pending == nil {
                     Button(lang.t("cuRefresh")) { model.refresh() }.disabled(model.busy)
                 }
-                if model.status.isSkydive {
-                    if model.pending != nil {
-                        Button(lang.t("cancel"), action: model.stopRequest)
-                    } else if !model.status.ready {
-                        Button(lang.t("cuOneClick"), action: model.requestPermissions)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(model.busy || !model.status.readable)
-                    }
-                } else if model.status.path != nil {
+                if model.pending != nil {
+                    Button(lang.t("cancel"), action: model.stopRequest)
+                } else if model.status.path != nil && (!model.status.isSkydive || !model.status.ready) {
                     Button(lang.t(model.status.ready ? "cuRegrant" : "cuGrant"), action: model.authorize)
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.busy)
+                        .disabled(model.busy || (model.status.isSkydive && !model.status.readable))
                 }
             }
         }
         .padding(24)
         .frame(width: 480)
-        .task { model.refresh(startRequest: startRequest) }
+        .task { await model.refreshComponents(startRequest: startRequest) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if model.status.isSkydive && model.pending == nil { model.refresh() }
+            if model.status.isSkydive { model.refresh(clearFailure: false) }
         }
         .onDisappear { model.stopRequest() }
         .interactiveDismissDisabled(model.busy)

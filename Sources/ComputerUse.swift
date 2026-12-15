@@ -23,6 +23,7 @@ enum ComputerUse {
 
     enum Failure: String {
         case settings = "cuSettingsFailed"
+        case settingsTimeout = "cuSettingsTimeout"
         case notFound = "cuNotFound"
         case unsigned = "cuUnsigned"
         case signature = "cuSignatureFailed"

@@ -24,7 +24,7 @@ TCC Helper 反过来做：读每个 App 的 `Info.plist`，反推它声明了哪
 
 **Computer Use 授权**会分别检查 Skydive 和 Codex Computer Use 的辅助功能、屏幕录制权限。两者都在时默认显示 Skydive。支持自定义 `CODEX_HOME`，也能找到未运行的组件。
 
-- 在 Skydive 页点「一键申请授权」，或从主界面点「一键授权」。如有缺项，工具会先打开对应的系统设置页面。请确认 Skydive 的开关并完成系统验证。工具最多复查两分钟，先检查录屏，再检查辅助功能。两项均已允许时不会重复申请。
+- 选中 Skydive 后点「补齐权限」，或从主界面点「一键授权」。工具会打开缺失权限对应的系统设置，请在其中启用 Skydive。工具最多复查两分钟，先检查录屏，再检查辅助功能。超时后可点「补齐权限」继续。两项均已允许时会显示确认结果。
 - 旧版 Computer Use 组件保留原来的管理员授权、备份与签名回读流程。应用内逐项批准仍由 ChatGPT / Codex 管理。
 - 自动扫描会列出声明了 `NSScreenCaptureUsageDescription` 且仍需系统确认的应用。这些待确认项不计入写入成功数。
 
@@ -96,7 +96,7 @@ then writes the corresponding rows into the TCC database.
 - **Advanced** lets you pick the database, target app and service. The running-app picker displays
   foreground apps by icon and name. Grant revokes and rewrites the selected permission in one transaction.
 - **Authorize Computer Use** checks Skydive and Codex Computer Use separately, including stopped apps and custom `CODEX_HOME` locations. Skydive is selected first when both are present.
-- **Request Access** or **Grant All** opens System Settings for missing Skydive permissions. Confirm the switch and authenticate in macOS. TCC Helper checks for up to two minutes, starting with Screen Recording and moving on to Accessibility if needed. The legacy helper retains its backup and verification flow.
+- **Grant Permissions** or **Grant All** opens System Settings for missing Skydive permissions. Enable Skydive in macOS. TCC Helper checks for up to two minutes, starting with Screen Recording and moving on to Accessibility if needed. Click **Grant Permissions** again if the check times out. The legacy helper retains its backup and verification flow.
 - Scans list apps with `NSScreenCaptureUsageDescription` awaiting system confirmation separately from successful writes.
 
 The DMG includes a universal app and CLI. With multiple components, specify `--app` for `--apply`. When Skydive needs approval, the CLI opens System Settings and exits with code 3. Run the check again after confirming.
