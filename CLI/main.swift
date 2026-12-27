@@ -227,7 +227,7 @@ case "list":
     guard pos.count >= 2 else { usage() }
     let i = target(pos[1])
     let (c, _) = clientOf(i)
-    let es = TCCCore.entries(db: db, client: c)
+    let es = TCCCore.entries(db: db, client: c, appPath: i.path)
     print("\(db.title) 中 client=\(c) 的条目：\(es.count) 条")
     for e in es {
         let n = ServiceCatalog.name(for: e.service)
@@ -260,8 +260,8 @@ case "dry", "grant", "revoke":
     var csreqTmp: String? = nil
     defer { if let p = csreqTmp { try? FileManager.default.removeItem(atPath: p) } }
 
-    if i.hasDR {
-        let (blob, note) = TCCCore.makeCsreq(dr: i.dr)
+    if !i.signingRequirement.isEmpty {
+        let (blob, note) = TCCCore.makeCsreq(dr: i.signingRequirement)
         print("csreq   : \(note)")
         guard let blob else { exit(1) }
         let tmp = NSTemporaryDirectory() + "tcchelper-cli-\(UUID().uuidString).bin"
@@ -287,11 +287,15 @@ case "dry", "grant", "revoke":
     _ = TCCCore.restartTCCD(needAdmin: false)
     sleep(1)
 
-    let after = TCCCore.entries(db: db, client: c)
-    if let e = after.first(where: { $0.service == service }) {
-        print("✓ 回读：\(e.stateText)  csreq=\(e.csreqLen)B  —— 条目在，被 tccd 接受")
+    let after = TCCCore.entries(db: db, client: c, appPath: i.path)
+    if let e = after.first(where: {
+        $0.service == service && $0.clientType == ct && $0.isStandard && $0.allowed &&
+        (i.signingRequirement.isEmpty || $0.signature == .matches)
+    }) {
+        print("✓ 回读：\(e.stateText)  csreq=\(e.csreqLen)B")
     } else {
-        print("⚠️ 回读没看到该条目 —— 可能被 tccd 判为无效清掉了")
+        print("未能确认当前应用的授权，请检查条目和签名。")
+        exit(1)
     }
 
 default:

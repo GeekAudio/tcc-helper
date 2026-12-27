@@ -5,6 +5,55 @@
 // 背景：AMFI 关闭的机器上 macOS 不再弹权限窗、也不生成条目，只能这样手工补。
 
 import Foundation
+import Security
+
+enum PermissionSignature: Equatable {
+    case unbound, matches, mismatch, unverified
+}
+
+/// Check the stored requirement against the actual bundle selected by the user.
+/// The same requirement is often shared by all permissions of an app.
+final class PermissionSignatureCheck {
+    private let path: String
+    private lazy var code: SecStaticCode? = {
+        var result: SecStaticCode?
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &result) == errSecSuccess else { return nil }
+        return result
+    }()
+    private var results: [String: PermissionSignature] = [:]
+
+    init(path: String) { self.path = path }
+
+    func check(_ hex: String) -> PermissionSignature {
+        guard !hex.isEmpty else { return .unbound }
+        if let cached = results[hex] { return cached }
+        let result = evaluate(hex)
+        results[hex] = result
+        return result
+    }
+
+    private func evaluate(_ hex: String) -> PermissionSignature {
+        guard hex.utf8.count.isMultiple(of: 2), let code else { return .unverified }
+        var data = Data()
+        var remaining = hex[...]
+        while !remaining.isEmpty {
+            guard let byte = UInt8(remaining.prefix(2), radix: 16) else { return .unverified }
+            data.append(byte)
+            remaining = remaining.dropFirst(2)
+        }
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithData(data as CFData, [], &requirement) == errSecSuccess,
+              let requirement else { return .unverified }
+        // This checks identity, not a full bundle integrity audit.
+        let flags = SecCSFlags(rawValue: kSecCSBasicValidateOnly)
+        switch SecStaticCodeCheckValidity(code, flags, requirement) {
+        case errSecSuccess: return .matches
+        case errSecCSReqFailed: return .mismatch
+        default: return .unverified
+        }
+    }
+}
 
 // MARK: - 进程执行
 
@@ -112,6 +161,7 @@ struct AppInfo {
     var note: String = ""
 
     var hasDR: Bool { !dr.isEmpty }
+    var signingRequirement: String { hasDR ? dr : drImplicit }
     /// 写进 access.client 的值
     var isBundle: Bool { !bundleID.isEmpty }
 }
@@ -257,7 +307,7 @@ enum TCCCore {
             if info.drImplicit.isEmpty {
                 info.note = "没有 designated requirement（未签名）⇒ csreq 只能留空，按 Bundle ID 匹配"
             } else {
-                info.note = "只有隐式 DR（ad-hoc：\(info.drImplicit.prefix(46))…）⇒ csreq 留空，按 Bundle ID 匹配"
+                info.note = "此应用使用隐式代码签名要求。更新后请核对各项授权的签名状态。"
             }
         }
         return info
@@ -409,7 +459,8 @@ enum TCCCore {
     static func listSQL(client: String) -> String {
         """
         SELECT service, client_type, auth_value, auth_reason, length(csreq),
-               datetime(last_modified,'unixepoch','localtime')
+               datetime(last_modified,'unixepoch','localtime'), hex(csreq), hex(indirect_object_identifier),
+               indirect_object_identifier='UNUSED'
         FROM access WHERE client=\(q(client)) ORDER BY service;
         """
     }
@@ -417,15 +468,24 @@ enum TCCCore {
     // ---- 执行 ----
 
     struct Entry: Identifiable {
-        var id: String { "\(service)-\(clientType)" }
+        var id: String { "\(service)-\(clientType)-\(recipient)" }
         var service: String
         var clientType: Int
         var authValue: Int
         var authReason: Int
         var csreqLen: Int
         var modified: String
+        var recipient: String
+        var isStandard: Bool
+        var signature: PermissionSignature
+
+        var allowed: Bool {
+            authValue == 2 && (signature == .matches || signature == .unbound)
+        }
 
         var stateText: String {
+            if authValue == 2 && signature == .mismatch { return "签名不符" }
+            if authValue == 2 && signature == .unverified { return "签名待核对" }
             switch authValue {
             case 0: return "已拒绝"
             case 2: return "已允许"
@@ -435,18 +495,20 @@ enum TCCCore {
         }
     }
 
-    static func entries(db: TCCDB, client: String) -> [Entry] {
-        let r = Sh.run("/usr/bin/sqlite3", ["-separator", "|", db.path, listSQL(client: client)])
+    static func entries(db: TCCDB, client: String, appPath: String) -> [Entry] {
+        let check = PermissionSignatureCheck(path: appPath)
+        let r = Sh.run("/usr/bin/sqlite3", ["-readonly", "-separator", "|", db.path, listSQL(client: client)])
         guard r.status == 0 else { return [] }
         return r.out.split(separator: "\n").compactMap { line in
             let f = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-            guard f.count >= 6 else { return nil }
+            guard f.count >= 9 else { return nil }
             return Entry(service: f[0],
                          clientType: Int(f[1]) ?? 0,
                          authValue: Int(f[2]) ?? -1,
                          authReason: Int(f[3]) ?? -1,
                          csreqLen: Int(f[4]) ?? 0,
-                         modified: f[5])
+                         modified: f[5], recipient: f[7], isStandard: f[8] == "1",
+                         signature: f[2] == "2" ? check.check(f[6]) : .unbound)
         }
     }
 

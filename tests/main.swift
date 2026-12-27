@@ -249,4 +249,25 @@ autoTarget.existing = updatedGrants
 check(autoTarget.pendingServices(in: .user).isEmpty, "repeated scan leaves the renewed permissions alone")
 check(updatedGrants.standardModifiedAt[camera] == updatedAt && updatedGrants.standardModifiedAt[appleEvents] == 0,
       "automatic renewal preserves current grants and specific Automation recipients")
+// A valid permission may predate a reinstall. Equally, a different build
+// may have the same timestamp as the old one.
+let signedPath = "/usr/bin/true"
+let (requirement, _) = TCCCore.makeCsreq(dr: "identifier \"com.apple.true\"")
+let requirementHex = requirement!.map { String(format: "%02X", $0) }.joined()
+let signatureCheck = PermissionSignatureCheck(path: signedPath)
+check(signatureCheck.check(requirementHex) == .matches, "valid app satisfies the stored code requirement")
+check(PermissionSignatureCheck(path: "/usr/bin/false").check(requirementHex) == .mismatch,
+      "a different executable does not inherit an allowed result")
+check(signatureCheck.check("") == .unbound && signatureCheck.check("a1") == .unverified,
+      "absent and unreadable requirements are distinct")
+let insertSignature = Sh.run("/usr/bin/sqlite3", [regrantDB,
+    "INSERT INTO access VALUES('\(microphone)','test.signed',0,2,4,1,X'\(requirementHex)',NULL,NULL,'UNUSED',0,500);"])
+check(insertSignature.status == 0, "signature fixture created")
+var signedGrants = AutoGrant.existingGrants(databasePath: regrantDB)["test.signed"]!
+signedGrants.checkSignatures(using: signatureCheck)
+check(!signedGrants.needsRefresh(microphone, updatedAt: 501),
+      "a newer file with a matching signature keeps its current grant")
+signedGrants.checkSignatures(using: PermissionSignatureCheck(path: "/usr/bin/false"))
+check(signedGrants.needsRefresh(microphone, updatedAt: 500),
+      "same-second replacement is detected when the signature differs")
 print("All TCC regression checks passed. No system permissions were changed.")

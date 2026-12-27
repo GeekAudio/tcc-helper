@@ -15,12 +15,12 @@ TCC Helper 反过来做：读每个 App 的 `Info.plist`，反推它声明了哪
 
 ## 怎么用
 
-**一键授权**会扫描已安装的应用，补齐缺失权限。如果 App 安装文件比现有授权更新，则在同一个数据库事务内撤销并重新授权。
+**一键授权**会检查已安装应用的权限记录。2.5.1 起，工具会用当前应用核对已有授权的代码签名要求。签名匹配时保留授权，签名不符时标为需要重新确认。缺少可核对的签名信息时，使用安装时间辅助判断。
 
 - 用户库（麦克风 / 摄像头 / 音频采集 / 蓝牙）不需要密码
 - 系统库（辅助功能 / 系统音频录制）会要一次管理员密码
 
-**高级模式**可以手动选择数据库、应用和权限。运行中应用列表按图标和名称显示前台应用。点击「授权」会在同一个事务内撤销并重新写入所选权限。
+**高级模式**可以手动选择数据库、应用和权限。运行中应用列表按图标和名称显示前台应用。「当前条目」与命令行 `list` 会区分「已允许」「签名不符」和「签名待核对」。权限更新后，请退出并重新打开目标应用，让它重新读取授权。
 
 **Computer Use 授权**会分别检查 Skydive 和 Codex Computer Use 的辅助功能、屏幕录制权限。两者都在时默认显示 Skydive。支持自定义 `CODEX_HOME`，也能找到未运行的组件。
 
@@ -90,11 +90,12 @@ then writes the corresponding rows into the TCC database.
 
 ### Usage
 
-- **Grant All** fills missing permissions for installed apps. If an app's installed files are newer
-  than its permission entry, it revokes and grants that permission again in one transaction.
+- **Grant All** checks the current app against each permission's stored signing requirement.
+  Matching grants survive reinstalls. A mismatch is detected even when timestamps coincide.
+  The installation date is a fallback when signature information is unavailable.
   The system database asks for an admin password once.
 - **Advanced** lets you pick the database, target app and service. The running-app picker displays
-  foreground apps by icon and name. Grant revokes and rewrites the selected permission in one transaction.
+  foreground apps by icon and name. The entries list and CLI distinguish valid, mismatched and unverified signatures. Reopen the target app after updating its permissions.
 - **Authorize Computer Use** checks Skydive and Codex Computer Use separately, including stopped apps and custom `CODEX_HOME` locations. Skydive is selected first when both are present.
 - Use **Grant Permissions** or **Grant All** for Skydive. After administrator authentication, TCC Helper backs up the system permissions database, grants access, and verifies the recorded app signature. The legacy helper uses the same authorization flow with its own app signature.
 - Scans list apps with `NSScreenCaptureUsageDescription` awaiting system confirmation separately from successful writes.

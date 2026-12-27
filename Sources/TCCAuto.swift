@@ -14,8 +14,22 @@ import Darwin
 struct AutoPermissions {
     var allowed: Set<String> = []
     var standardModifiedAt: [String: Int64] = [:]
+    var requirements: [String: String] = [:]
+    var signatures: [String: PermissionSignature] = [:]
+
+    mutating func checkSignatures(using check: PermissionSignatureCheck) {
+        for (service, requirement) in requirements where allowed.contains(service) {
+            signatures[service] = check.check(requirement)
+        }
+    }
 
     func needsRefresh(_ service: String, updatedAt: Int64) -> Bool {
+        // Installer timestamps may be preserved or rounded to the same second.
+        switch signatures[service] {
+        case .matches: return false
+        case .mismatch: return true
+        default: break
+        }
         guard let modifiedAt = standardModifiedAt[service], modifiedAt > 0 else { return false }
         return modifiedAt < updatedAt
     }
@@ -43,7 +57,11 @@ struct AutoTarget: Identifiable {
 
     func permissions(in db: TCCDB) -> AutoPermissions { db == .system ? systemExisting : existing }
 
-    var pendingSettings: [String] { settingsServices.filter { !systemExisting.allowed.contains($0) } }
+    var pendingSettings: [String] {
+        settingsServices.filter {
+            !systemExisting.allowed.contains($0) || systemExisting.signatures[$0] == .mismatch
+        }
+    }
 
     func pendingServices(in db: TCCDB) -> [String] {
         let grants = permissions(in: db)
@@ -55,11 +73,7 @@ struct AutoTarget: Identifiable {
     var pendingCount: Int { pendingServices(in: .user).count + pendingServices(in: .system).count }
 
     func requirementForGrant(in db: TCCDB) -> String {
-        if hasDR { return dr }
-        // 重授已更新的 ad-hoc App 时，使用当前签名的 cdhash 绑定新条目。
-        let grants = permissions(in: db)
-        return declaredServices(in: db).contains { grants.needsRefresh($0, updatedAt: updatedAt) }
-            ? drImplicit : ""
+        hasDR ? dr : drImplicit
     }
 }
 
@@ -391,6 +405,9 @@ enum AutoGrant {
             var target = target
             target.existing = existingUser[target.bundleID] ?? AutoPermissions()
             target.systemExisting = existingSystem[target.bundleID] ?? AutoPermissions()
+            let check = PermissionSignatureCheck(path: target.path)
+            target.existing.checkSignatures(using: check)
+            target.systemExisting.checkSignatures(using: check)
             return target
         }
         return targets.sorted { $0.bundleID < $1.bundleID }
@@ -400,16 +417,18 @@ enum AutoGrant {
     static func existingGrants(databasePath: String) -> [String: AutoPermissions] {
         let sql = """
             SELECT client, service, MAX(CASE WHEN auth_value=2 THEN 1 ELSE 0 END),
-                COALESCE(MAX(CASE WHEN indirect_object_identifier='UNUSED' THEN last_modified END), 0)
+                COALESCE(MAX(CASE WHEN indirect_object_identifier='UNUSED' THEN last_modified END), 0),
+                MAX(CASE WHEN indirect_object_identifier='UNUSED' AND auth_value=2 THEN hex(csreq) END)
             FROM access WHERE client_type=0 GROUP BY client, service;
             """
         let r = Sh.run("/usr/bin/sqlite3", ["-readonly", "-separator", "|", databasePath, sql])
         guard r.status == 0 else { return [:] }
         var out: [String: AutoPermissions] = [:]
         for line in r.out.split(separator: "\n") {
-            let f = line.split(separator: "|", maxSplits: 3).map(String.init)
-            guard f.count == 4, let timestamp = Int64(f[3]) else { continue }
+            let f = line.split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
+            guard f.count == 5, let timestamp = Int64(f[3]) else { continue }
             out[f[0], default: AutoPermissions()].standardModifiedAt[f[1]] = timestamp
+            if !f[4].isEmpty { out[f[0], default: AutoPermissions()].requirements[f[1]] = f[4] }
             if f[2] == "1" {
                 out[f[0], default: AutoPermissions()].allowed.insert(f[1])
             }
@@ -442,6 +461,7 @@ enum AutoGrant {
         var sql = "BEGIN IMMEDIATE;\n"
         var tmps: [String] = []
         var computerUseWrites: [(target: AutoTarget, services: [String], csreq: Data)] = []
+        var ordinaryWrites: [(target: AutoTarget, services: [String])] = []
         defer { for path in tmps { try? FileManager.default.removeItem(atPath: path) } }
 
         for var t in items {
@@ -462,6 +482,11 @@ enum AutoGrant {
                 t.hasDR = true
             }
             let requirement = t.requirementForGrant(in: db)
+            if requirement.isEmpty && svcList.contains(where: { t.permissions(in: db).requirements[$0] != nil }) {
+                res.failed += svcList.count
+                res.log.append("✗ \(t.displayName)：无法核对当前签名，保留原绑定。")
+                continue
+            }
             if !requirement.isEmpty {
                 let (blob, note) = TCCCore.makeCsreq(dr: requirement)
                 guard let blob, blob.starts(with: [0xfa, 0xde, 0x0c, 0x00]) else {
@@ -483,6 +508,7 @@ enum AutoGrant {
                     continue
                 }
             }
+            if !isComputerUse { ordinaryWrites.append((t, svcList)) }
             for s in svcList {
                 sql += permissionSQL(for: t, service: s, db: db, csreqPath: csreqPath) + "\n"
                 res.granted += 1
@@ -518,6 +544,22 @@ enum AutoGrant {
         // 原因：用户域里 kickstart 是实测有效的路径（pid 438 → 3275），
         // 而 root 在提权脚本里操作 gui/<uid> 域没实测过，双保险。
         _ = TCCCore.restartTCCD(needAdmin: false)
+        if !ordinaryWrites.isEmpty {
+            let records = existingGrants(databasePath: db.path)
+            for write in ordinaryWrites {
+                var grants = records[write.target.bundleID] ?? AutoPermissions()
+                grants.checkSignatures(using: PermissionSignatureCheck(path: write.target.path))
+                let signed = !write.target.requirementForGrant(in: db).isEmpty
+                let failed = write.services.filter {
+                    !grants.allowed.contains($0) || (signed && grants.signatures[$0] != .matches)
+                }
+                if !failed.isEmpty {
+                    res.granted -= failed.count
+                    res.failed += failed.count
+                    res.log.append("✗ \(write.target.displayName)：授权或签名回读异常 \(failed.joined(separator: ", "))")
+                }
+            }
+        }
         for write in computerUseWrites {
             let verified = ComputerUse.verifiedServices(client: write.target.bundleID,
                                                         services: write.services, csreq: write.csreq)

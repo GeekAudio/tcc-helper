@@ -131,7 +131,10 @@ enum CopyTable {
         "revokedNone":      "该应用在此数据库中没有条目",
         "previewOnly":      "预演完成，未写入数据库",
         "verified":         "回读确认：条目已被系统接受",
-        "notVerified":      "回读没看到条目，可能被判为无效清掉了",
+        "notVerified":      "未能确认当前应用的授权，请检查条目和签名",
+        "implicitDR":       "临时签名，更新后需核对授权",
+        "signatureMismatch": "签名不符",
+        "signatureUnknown": "签名待核对",
 
         // 高级模式 · 条目
         "entries":          "当前条目",
@@ -266,7 +269,10 @@ enum CopyTable {
         "revokedNone":      "This app has no entry in this database",
         "previewOnly":      "Preview finished, nothing written",
         "verified":         "Read-back confirmed: the entry was accepted",
-        "notVerified":      "Read-back found nothing — the entry may have been discarded",
+        "notVerified":      "Could not verify the grant. Check the entry and signature.",
+        "implicitDR":       "Ad hoc signature. Check grants after updates.",
+        "signatureMismatch": "Mismatch",
+        "signatureUnknown": "Unverified",
 
         // Advanced · entries
         "entries":          "Existing Entries",

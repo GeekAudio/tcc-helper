@@ -120,8 +120,8 @@ final class AdvancedModel: ObservableObject {
                                          bundleID: bid,
                                          isMain: main,
                                          declared: declared,
-                                         grantedUser: Self.grantedServices(bid, .user),
-                                         grantedSystem: Self.grantedServices(bid, .system)))
+                                         grantedUser: Self.grantedServices(bid, .user, path: p),
+                                         grantedSystem: Self.grantedServices(bid, .system, path: p)))
         }
 
         add(app.path, main: true)
@@ -137,12 +137,9 @@ final class AdvancedModel: ObservableObject {
     }
 
     /// 某个 client 在指定库里已「允许」的服务
-    static func grantedServices(_ client: String, _ db: TCCDB) -> [String] {
-        let r = Sh.run("/usr/bin/sqlite3",
-                       ["-separator", "|", db.path,
-                        "select service from access where client=\(TCCCore.shellQuote(client)) and auth_value=2 order by service;"])
-        guard r.status == 0 else { return [] }
-        return r.out.split(separator: "\n").map(String.init)
+    static func grantedServices(_ client: String, _ db: TCCDB, path: String) -> [String] {
+        let entries = TCCCore.entries(db: db, client: client, appPath: path)
+        return Set(entries.filter(\.allowed).map(\.service)).sorted()
     }
 
     func setApp(_ path: String) {
@@ -227,7 +224,7 @@ final class AdvancedModel: ObservableObject {
 
     func refresh() {
         guard !app.path.isEmpty else { return }
-        entries = TCCCore.entries(db: db, client: clientValue)
+        entries = TCCCore.entries(db: db, client: clientValue, appPath: app.path)
     }
 
     // MARK: 操作
@@ -260,8 +257,8 @@ final class AdvancedModel: ObservableObject {
             defer {
                 if let p = csreqPath { try? FileManager.default.removeItem(atPath: p) }
             }
-            if target.hasDR {
-                let (data, note) = TCCCore.makeCsreq(dr: target.dr)
+            if !target.signingRequirement.isEmpty {
+                let (data, note) = TCCCore.makeCsreq(dr: target.signingRequirement)
                 guard let data, data.starts(with: [0xfa, 0xde, 0x0c, 0x00]) else {
                     DispatchQueue.main.async {
                         self.busy = false
@@ -297,9 +294,18 @@ final class AdvancedModel: ObservableObject {
             } else {
                 _ = TCCCore.restartTCCD(needAdmin: false)
                 Thread.sleep(forTimeInterval: 1.0)
-                n = backedUp
-                    ? Notice(key: "writeOK", detail: svc, ok: true)
-                    : Notice(key: "backupFailed", ok: false)
+                let entries = TCCCore.entries(db: database, client: client, appPath: target.path)
+                let verified = entries.contains {
+                    $0.service == svc && $0.clientType == ct && $0.isStandard && $0.allowed &&
+                    (target.signingRequirement.isEmpty || $0.signature == .matches)
+                }
+                if !verified {
+                    n = Notice(key: "notVerified", detail: svc, ok: false)
+                } else {
+                    n = backedUp
+                        ? Notice(key: "writeOK", detail: svc, ok: true)
+                        : Notice(key: "backupFailed", ok: false)
+                }
             }
 
             DispatchQueue.main.async {
@@ -580,7 +586,8 @@ struct AdvancedView: View {
             if !m.app.version.isEmpty {
                 row(lang.t("version"), m.app.version)
             }
-            row(lang.t("signature"), m.app.hasDR ? lang.t("signedDR") : lang.t("noDR"))
+            let signature = m.app.hasDR ? "signedDR" : (m.app.drImplicit.isEmpty ? "noDR" : "implicitDR")
+            row(lang.t("signature"), lang.t(signature))
             if !m.app.team.isEmpty {
                 row(lang.t("issuer"), m.app.team)
             }
@@ -775,10 +782,10 @@ struct AdvancedView: View {
                 } else {
                     ForEach(m.entries) { e in
                         HStack(spacing: 8) {
-                            Text(stateText(e.authValue))
+                            Text(stateText(e))
                                 .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(e.authValue == 2 ? .green : (e.authValue == 0 ? .red : .orange))
-                                .frame(width: 48, alignment: .leading)
+                                .foregroundStyle(e.allowed ? .green : (e.authValue == 0 ? .red : .orange))
+                                .frame(width: 82, alignment: .leading)
                             Text(lang.service(e.service))
                                 .font(.system(size: 10.5))
                                 .frame(width: 118, alignment: .leading)
@@ -799,8 +806,10 @@ struct AdvancedView: View {
         }
     }
 
-    private func stateText(_ v: Int) -> String {
-        switch v {
+    private func stateText(_ entry: TCCCore.Entry) -> String {
+        if entry.authValue == 2 && entry.signature == .mismatch { return lang.t("signatureMismatch") }
+        if entry.authValue == 2 && entry.signature == .unverified { return lang.t("signatureUnknown") }
+        switch entry.authValue {
         case 0: return lang.t("denied")
         case 2: return lang.t("allowed")
         case 3: return lang.t("undecided")

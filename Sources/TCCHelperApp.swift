@@ -456,6 +456,7 @@ struct RootView: View {
             model.review = model.review.compactMap { item in
                 var updated = item
                 updated.systemExisting = grants[item.bundleID] ?? AutoPermissions()
+                updated.systemExisting.checkSignatures(using: PermissionSignatureCheck(path: item.path))
                 return updated.pendingSettings.isEmpty ? nil : updated
             }
         }
